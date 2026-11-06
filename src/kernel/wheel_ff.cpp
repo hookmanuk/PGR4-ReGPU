@@ -88,11 +88,13 @@ void LogEffect(const char* call, uint32_t address, uint32_t extra)
 }
 
 // With an XOVERLAPPED the call completes at once and returns STATUS_PENDING (FH1 patch 0101).
-void Done(PPCContext& ctx, uint32_t overlapped)
+// length: what the call reports it did. SetEffect's is its effect count: PGR4's setup (sub_82310F60, state 3) goes on
+// only when its overlapped result says all 4 were taken; at 0 it set them up again every frame, with no forces.
+void Done(PPCContext& ctx, uint32_t overlapped, uint32_t length = 0)
 {
     if (overlapped)
     {
-        CompleteOverlapped(overlapped, 0);
+        CompleteOverlapped(overlapped, 0, 0, length);
         Return(ctx, X_STATUS_PENDING);
         return;
     }
@@ -135,7 +137,7 @@ void SetEffect(PPCContext& ctx, uint8_t*)
         WheelFfDefine(GuestEffect(effects + i * 4 * kEffectWords));
         Track(effects + i * 4 * kEffectWords, 0);
     }
-    Done(ctx, ctx.r6.u32);
+    Done(ctx, ctx.r6.u32, count);
 }
 
 // (handle, effect, flags, overlapped): flags say what changed (0x400 the parameters, 0x100 the gain).

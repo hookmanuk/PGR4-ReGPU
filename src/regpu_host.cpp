@@ -80,6 +80,11 @@ void GpuStart()
     c.enhance = s.enhance;
     c.msaa = s.msaa;
     c.lowPerformance = s.lowPerformance;
+    // VR: ReGPU's layer reads these at Start.
+    if (s.vr && !getenv("REGPU_VR"))
+        _putenv_s("REGPU_VR", "1");
+    if (!s.vrEye.empty() && !getenv("REGPU_VR_EYE"))
+        _putenv_s("REGPU_VR_EYE", s.vrEye.c_str());
     // The game's Present waits for the GPU to finish an earlier frame, and the GPU waited for each batch of
     // the frame to be recorded: recording and GPU work took turns (FX-8350 + GTX 970 race: GPU busy 13.5 ms
     // of a 27.8 ms frame). Submitting every 512 draws lets the GPU start early: 35.7 -> 43.9 fps there

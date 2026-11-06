@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -57,6 +58,19 @@ Views g_views;
 std::atomic<bool> g_recentre{ true };
 XrPosef g_origin{ { 0, 0, 0, 1 }, { 0, 0, 0 } };
 std::atomic<uint64_t> g_submitted{ 0 };
+
+// Where the renderer's thread spends a frame in the runtime (logged every 5 seconds).
+struct LoopTimes
+{
+    using Clock = std::chrono::steady_clock;
+    double acquire = 0, release = 0, end = 0, wait = 0, begin = 0, locate = 0, worstEnd = 0, worstWait = 0;
+    uint64_t frames = 0;
+    Clock::time_point last = Clock::now();
+} g_loop;
+double MsSince(LoopTimes::Clock::time_point t)
+{
+    return std::chrono::duration<double, std::milli>(LoopTimes::Clock::now() - t).count();
+}
 
 #define XR_FUNCTIONS(X)                                                                                                     \
     X(xrGetSystem) X(xrGetSystemProperties) X(xrEnumerateViewConfigurationViews) X(xrCreateSession)                          \
@@ -190,8 +204,14 @@ void NextFrame()
         return;
     XrFrameWaitInfo wait{ XR_TYPE_FRAME_WAIT_INFO };
     XrFrameState state{ XR_TYPE_FRAME_STATE };
+    auto t0 = LoopTimes::Clock::now();
     if (!Ok(pxrWaitFrame(g_session, &wait, &state), "xrWaitFrame"))
         return;
+    {
+        const double ms = MsSince(t0);
+        g_loop.wait += ms;
+        g_loop.worstWait = std::max(g_loop.worstWait, ms);
+    }
     g_displayTime = state.predictedDisplayTime;
     g_displayPeriod = state.predictedDisplayPeriod;
     // The game's frame rate (and its physics step) follow the headset's.
@@ -205,10 +225,21 @@ void NextFrame()
     }
     g_shouldRender = state.shouldRender;
     XrFrameBeginInfo begin{ XR_TYPE_FRAME_BEGIN_INFO };
+    t0 = LoopTimes::Clock::now();
     if (!XR_SUCCEEDED(pxrBeginFrame(g_session, &begin)))
         return;
+    g_loop.begin += MsSince(t0);
     g_frameBegun = true;
+    t0 = LoopTimes::Clock::now();
     LocateViews();
+    g_loop.locate += MsSince(t0);
+    if (++g_loop.frames, MsSince(g_loop.last) > 5000)
+    {
+        const double n = double(g_loop.frames), seconds = MsSince(g_loop.last) / 1000;
+        Log("vr: %.1f FPS; in the runtime, ms a frame: acquire %.2f, release %.2f, end %.2f (worst %.1f), wait %.2f (worst %.1f), begin %.2f, locate %.2f", n / seconds, g_loop.acquire / n,
+            g_loop.release / n, g_loop.end / n, g_loop.worstEnd, g_loop.wait / n, g_loop.worstWait, g_loop.begin / n, g_loop.locate / n);
+        g_loop = {};
+    }
 }
 } // namespace
 
@@ -446,6 +477,7 @@ bool AcquireEyeTargets(EyeTargets& out)
 {
     if (!g_running || !g_frameBegun)
         return false;
+    const auto t0 = LoopTimes::Clock::now();
     for (int i = 0; i < 2; i++)
     {
         Swapchain& s = g_swapchains[i];
@@ -459,6 +491,7 @@ bool AcquireEyeTargets(EyeTargets& out)
         s.acquired = true;
         out.image[i] = s.images[s.index].texture;
     }
+    g_loop.acquire += MsSince(t0);
     return true;
 }
 
@@ -467,6 +500,7 @@ void Submit()
     if (!g_enabled)
         return;
     const bool haveImages = g_swapchains[0].acquired && g_swapchains[1].acquired;
+    auto t0 = LoopTimes::Clock::now();
     for (Swapchain& s : g_swapchains)
         if (s.acquired)
         {
@@ -474,6 +508,7 @@ void Submit()
             pxrReleaseSwapchainImage(s.handle, &ri);
             s.acquired = false;
         }
+    g_loop.release += MsSince(t0);
     if (g_running && g_frameBegun)
     {
         XrCompositionLayerProjectionView pv[2]{};
@@ -496,7 +531,13 @@ void Submit()
         end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         end.layerCount = haveImages && g_shouldRender ? 1 : 0;
         end.layers = layers;
+        t0 = LoopTimes::Clock::now();
         Ok(pxrEndFrame(g_session, &end), "xrEndFrame");
+        {
+            const double ms = MsSince(t0);
+            g_loop.end += ms;
+            g_loop.worstEnd = std::max(g_loop.worstEnd, ms);
+        }
         g_frameBegun = false;
         g_submitted.fetch_add(1, std::memory_order_relaxed);
     }

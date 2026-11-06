@@ -10587,7 +10587,9 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // and must keep spanning the width (squeezing them warped the image outside 16:9).
     vc->vwide[3] = g_drawSamplesResolve ? 0.0f : 1.0f;
     // VR: both eyes in this draw, or one image?
-    const bool vrStereoDraw = vr::Enabled() && !g_occlusionOpen &&
+    // (Only a query's own invisible draws stay in one eye: they count samples once. A draw that writes colour
+    // inside a query must reach both eyes: the menus' whole backdrop is drawn in one.)
+    const bool vrStereoDraw = vr::Enabled() && !(g_occlusionOpen && (gpureg::Get(RB_COLOR_MASK) & 0xF) == 0) &&
         (WidePass() || ((vrSamplesStereo || VrPassStereo()) && (gpureg::Get(RB_SURFACE_INFO) & 0x3FFF) > kVrMonoPitch));
     if (vrStereoDraw && !WidePass())
         VrMarkPassStereo();
@@ -11055,7 +11057,9 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             C().list->IASetIndexBuffer(&indexView);
         }
         auto issue = [&] {
-            const UINT instances = vrStereoDraw ? 2 : 1;
+            // REGPU_VR_ONE_EYE (live, measuring only): the left eye alone, what the second instance costs.
+            static LiveSwitch oneEye("REGPU_VR_ONE_EYE");
+            const UINT instances = vrStereoDraw && !oneEye ? 2 : 1;
             if (indexedCount)
                 C().list->DrawIndexedInstanced(indexedCount, instances, 0, 0, 0);
             else
@@ -11784,7 +11788,10 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     if (fromResolve)
         if (ID3D12Resource* enhanced = EnhanceFrontBuffer(shown))
             shown = enhanced;
-    const bool presenting = fromResolve && PresenterRecordCopy(C().list->Real(), shown, overlay, kOverlayW, kOverlayH);
+    // VR: the desktop window mirrors the left eye. REGPU_VR_NO_MIRROR=1 (live) stops it; measured slower on the
+    // simulator at 5120 an eye (60 against 74 FPS on the race grid), so it stays on.
+    static LiveSwitch vrNoMirror("REGPU_VR_NO_MIRROR");
+    const bool presenting = fromResolve && !vrNoMirror && PresenterRecordCopy(C().list->Real(), shown, overlay, kOverlayW, kOverlayH);
     // VR: the frame's eyes to the runtime's images.
     if (vr::Enabled() && fromResolve && it->second.stereo && it->second.right)
         VrCopyEyes(shown, it->second.right.Get(), it->second.guestFormat == 7);

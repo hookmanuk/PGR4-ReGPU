@@ -126,6 +126,7 @@ struct Driver
     SDL_HapticEffect sent[wheel::kMaxBlocks];
     bool running[wheel::kMaxBlocks] = {};
     float steering = 0;              // the eased steering force, -1 to 1
+    float centre[wheel::kMaxBlocks] = {}; // the springs' eased centres
     steady_clock::time_point updated; // the game's last steering force
     float fade = 0;
     bool driving = true; // from the game (FM2's hook): off in menus, pauses and replays; PGR4 has none
@@ -658,9 +659,27 @@ void Apply(Driver& d, uint32_t block, float dt)
             if (d.fx[i] >= 0 && std::abs(fx.constant.level - d.sent[i].constant.level) < 32 && fx.constant.level != 0)
                 fx.constant.level = d.sent[i].constant.level;
         }
+        else if (e.type == wheel::kSine && (d.features & SDL_HAPTIC_SINE))
+        {
+            // The road: chatter, rough ground, rumble strips.
+            fx.type = SDL_HAPTIC_SINE;
+            fx.periodic.direction.type = SDL_HAPTIC_STEERING_AXIS;
+            fx.periodic.length = SDL_HAPTIC_INFINITY;
+            fx.periodic.period = wheel::SinePeriodMs(e);
+            fx.periodic.magnitude = Sint16(std::lround(wheel::SineLevel(e, scale) * 32767.0f));
+            play = d.game.Active(block) && fx.periodic.magnitude > 0;
+            // Updating restarts the wave on some drivers: small changes wait.
+            if (d.fx[i] >= 0 && d.sent[i].type == SDL_HAPTIC_SINE && std::abs(fx.periodic.magnitude - d.sent[i].periodic.magnitude) < 256 &&
+                std::abs(int(fx.periodic.period) - int(d.sent[i].periodic.period)) < 4)
+                fx.periodic = d.sent[i].periodic;
+        }
         else if (condition && (d.features & condition))
         {
-            const wheel::Condition c = wheel::ConditionOf(e, scale);
+            wheel::Condition c = wheel::ConditionOf(e, scale);
+            // The springs' centre moves with the car's slide, a new value once or twice a frame: eased, as the
+            // constant force is, or a direct drive wheel shows every step.
+            d.centre[i] += (c.center - d.centre[i]) * std::min(1.0f, dt / kSmoothSeconds);
+            c.center = d.centre[i];
             fx.type = condition;
             fx.condition.direction.type = SDL_HAPTIC_STEERING_AXIS;
             fx.condition.length = SDL_HAPTIC_INFINITY;

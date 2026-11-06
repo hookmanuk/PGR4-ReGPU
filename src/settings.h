@@ -4,7 +4,7 @@
 
 // Player settings: Documents\pgr4\settings.ini. Environment
 // variables (PGR4_RESOLUTION, PGR4_RENDER_SCALE, PGR4_MAX_FPS, PGR4_VSYNC, PGR4_FULLSCREEN,
-// PGR4_PROFILE, PGR4_SKIP_INTRO) override the file for testing.
+// PGR4_PROFILE, PGR4_SKIP_INTRO, PGR4_VR, PGR4_SCREEN_SHAKE) override the file for testing.
 struct Settings
 {
     std::string profile = "Player";     // the gamer profile name the game sees
@@ -20,6 +20,10 @@ struct Settings
     bool lowPerformance = false;         // old CPUs: renderer optimisations that cost them are off (regpu Config)
     int anisotropy = -1;                 // texture filtering: -1 the game's own, 0 none (trilinear), 2-16 samples
     bool hideShaderOverlay = true;       // no shader compiler box in the corner (REGPU_NO_OVERLAY); on by default
+    bool vr = false;                     // the headset (OpenXR), through ReGPU's VR layer
+    std::string vrEye;                   // the eye size, "WxH" (empty: what the headset recommends)
+    float vrFov = 1.4f;                  // how much wider the game's camera sees in VR (what it culls against)
+    int screenShake = -1;                // the camera's speed and passing shake: 0 off, 1 on; -1 off in VR, on flat
     // The 0.1.2 renderer threading, each -1 auto (on), 0 off, 1 on (see regpu_host.cpp):
     // draw_workers, early_fences, async_splits in settings.ini.
     int drawWorkers = -1, earlyFences = -1, asyncSplits = -1;

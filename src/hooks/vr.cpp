@@ -3,7 +3,12 @@
 // Field of view: the game culls against its own camera's frustum, so what a headset sees beyond the flat game's 90
 // degrees must be inside that frustum. Each camera's vertical field of view comes from sub_822C0638(camera), read
 // by sub_822C2410 when it builds the projection; the eyes are worked out from the projection the draws then use.
-// PGR4_VR_FOV=<scale>: that much wider (default below).
+// Settings: vr_fov (PGR4_VR_FOV), how much wider.
+//
+// Screen shake: the game's own named settings (at their fixed addresses in this executable, the value at +32).
+// Camera.Shake.Enable gates the speed shake in sub_827DD588, Camera.PassingShake.Enable the shake as a car passes
+// in sub_824BA960. Settings: screen_shake (PGR4_SCREEN_SHAKE): 0 off, 1 on; by default off in VR, on flat.
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -13,19 +18,45 @@
 #include "kernel/imports.h"
 #include "log.h"
 #include "memory.h"
+#include "settings.h"
 
 namespace
 {
-bool VrOn()
+constexpr uint32_t kCameraShakeEnable = 0x82C94460, kPassingShakeEnable = 0x82AB4638;
+void SetBoolSetting(uint32_t setting, bool on) { *GuestPtr<uint8_t>(setting + 32) = on ? 1 : 0; }
+// Applied each time a camera is built: the game's scripts may set them too.
+void ApplyScreenShake()
 {
-    static const bool on = getenv("REGPU_VR") && atoi(getenv("REGPU_VR")) != 0;
-    return on;
+    const Settings& s = GetSettings();
+    const bool on = s.screenShake < 0 ? !s.vr : s.screenShake != 0;
+    if (on && s.screenShake < 0)
+        return; // flat, not asked for: as the game has it
+    SetBoolSetting(kCameraShakeEnable, on);
+    SetBoolSetting(kPassingShakeEnable, on);
 }
-double FovScale()
+}
+
+PPC_FUNC_IMPL(__imp__sub_827D4DB8);
+
+// sub_827D4DB8(out, camera, flag): the camera's view matrix, three rows, from its orientation and position.
+PPC_FUNC(sub_827D4DB8)
 {
-    static const double scale = getenv("PGR4_VR_FOV") ? atof(getenv("PGR4_VR_FOV")) : 1.0;
-    return scale;
-}
+    const uint32_t out = ctx.r3.u32, camera = ctx.r4.u32;
+    __imp__sub_827D4DB8(ctx, base);
+    static const bool trace = getenv("PGR4_VR_VIEW_TRACE") != nullptr;
+    if (!trace)
+        return;
+    static uint32_t calls = 0;
+    if (calls++ % 2000 == 0)
+    {
+        float m[12];
+        for (int i = 0; i < 12; i++)
+        {
+            const uint32_t v = LoadBE32(out + i * 4);
+            memcpy(&m[i], &v, 4);
+        }
+        Log("vr view: camera %08X lr %08X | %.4f %.4f %.4f %.3f | %.4f %.4f %.4f %.3f | %.4f %.4f %.4f %.3f", camera, uint32_t(ctx.lr), m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+    }
 }
 
 PPC_FUNC_IMPL(__imp__sub_822C0638);
@@ -35,7 +66,9 @@ PPC_FUNC(sub_822C0638)
 {
     const uint32_t camera = ctx.r3.u32;
     __imp__sub_822C0638(ctx, base);
-    if (!VrOn())
+    ApplyScreenShake();
+    const Settings& settings = GetSettings();
+    if (!settings.vr)
         return;
     static std::mutex mutex;
     static std::set<std::pair<uint32_t, int>> seen;
@@ -44,5 +77,5 @@ PPC_FUNC(sub_822C0638)
         if (seen.size() < 64 && seen.insert({ camera, int(ctx.f1.f64 * 1000) }).second)
             Log("vr: camera %08X field of view %.4f (viewport index %u)", camera, ctx.f1.f64, LoadBE32(camera + 32));
     }
-    ctx.f1.f64 = std::min(ctx.f1.f64 * FovScale(), 2.8);
+    ctx.f1.f64 = std::min(ctx.f1.f64 * double(settings.vrFov), 2.8);
 }

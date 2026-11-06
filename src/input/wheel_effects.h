@@ -7,16 +7,19 @@
 //
 // An effect is 29 big-endian words: block (1-based), type, a word the game sets to 4, gain
 // (0-255), seven fixed words, then the type's parameters from word 11. Types in the HID PID order:
-// 1 constant, 8 spring, 9 damper, 10 inertia, 11 friction. The constant force's word 11 is the
+// 1 constant, 4 sine, 8 spring, 9 damper, 10 inertia, 11 friction. The constant force's word 11 is the
 // steering force, -127 to 127, positive turning the wheel right; a condition's words 11-16 are
 // its centre, the coefficients on the positive and negative side (-127 to 127, positive pulls
-// back to the centre), the saturations on each side and the dead band (0-255).
+// back to the centre), the saturations on each side and the dead band (0-255). PGR4's sine carries its
+// magnitude in word 11 (0-255) and its period in milliseconds in word 14: the road's chatter, its rough ground
+// and rumble strips. Its other forces: two springs whose centre follows the car's slide (the self-aligning
+// force) and whose negative outer spring is the loss of grip, and a friction that falls with grip.
 #include <algorithm>
 #include <cstdint>
 
 namespace wheel
 {
-constexpr uint32_t kConstant = 1, kSpring = 8, kDamper = 9, kInertia = 10, kFriction = 11;
+constexpr uint32_t kConstant = 1, kSine = 4, kSpring = 8, kDamper = 9, kInertia = 10, kFriction = 11;
 constexpr uint32_t kEffectWords = 29; // 0x74 bytes
 constexpr uint32_t kMaxBlocks = 16;   // what GetDeviceInfo reports; FM2 uses 1-5
 constexpr uint32_t kOpStop = 3;       // EffectOperation; the game starts with 2
@@ -110,6 +113,17 @@ inline float Scale(const Effect& e, uint32_t deviceGain, float strength)
 inline float ConstantLevel(const Effect& e, float scale)
 {
     return std::clamp(e.magnitude / 127.0f, -1.0f, 1.0f) * scale;
+}
+
+// The vibration's strength, 0 to 1.
+inline float SineLevel(const Effect& e, float scale)
+{
+    return std::clamp(e.magnitude / 255.0f, 0.0f, 1.0f) * scale;
+}
+// The vibration's period in milliseconds (word 14), within what a wheel's motor can show.
+inline uint16_t SinePeriodMs(const Effect& e)
+{
+    return uint16_t(std::clamp(e.posSat, 10, 1000));
 }
 
 // A condition on the steering axis as fractions of the full range.
