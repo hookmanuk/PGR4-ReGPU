@@ -9632,6 +9632,15 @@ vr::Projection g_vrProjection{ 1.0f, 1.0f, 0, 0, 1, -0.1f, 1 };
 std::shared_mutex g_vrProjectionMutex;
 std::atomic<uint64_t> g_vrProjectionSerial{ 1 };
 float g_vrLastCamera[4][4]; // the debug server's "vrcam"
+// regpu::VrCameraTurned: what the game turned its camera by, by the forward axis it then draws with.
+struct VrTurn
+{
+    uint32_t key[3] = {};
+    float rows[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+};
+VrTurn g_vrTurns[64];
+std::atomic<uint32_t> g_vrTurnNext{ 0 };
+std::shared_mutex g_vrTurnMutex;
 void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
 {
     static const uint32_t vpConstant = getenv("REGPU_VR_VP") ? uint32_t(atoi(getenv("REGPU_VR_VP"))) : 4u;
@@ -9672,9 +9681,44 @@ void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
     }
     if (!noView)
         memcpy(g_vrLastCamera, rows, sizeof(rows));
+    // What this view-projection has already been turned by. (A draw with its own constants, the player's car
+    // with its world-view-projection in c20, keeps the last one: the scene's camera constants are set once per view.)
+    thread_local uint32_t t_turnKey[3] = {};
+    thread_local float t_turn[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    bool turnChanged = false;
+    if (!noView)
+    {
+        uint32_t key[3];
+        memcpy(key, rows[3], sizeof(key));
+        if (memcmp(key, t_turnKey, sizeof(key)) != 0)
+        {
+            // (The closest: the game's matrix inverse may leave the last bits different.)
+            std::shared_lock read(g_vrTurnMutex);
+            const VrTurn* found = nullptr;
+            float best = 1e-3f;
+            for (const VrTurn& t : g_vrTurns)
+            {
+                float k[3];
+                memcpy(k, t.key, sizeof(k));
+                const float d = std::fabs(k[0] - rows[3][0]) + std::fabs(k[1] - rows[3][1]) + std::fabs(k[2] - rows[3][2]);
+                if (d < best)
+                    best = d, found = &t;
+            }
+            static std::atomic<uint32_t> hits{ 0 }, misses{ 0 };
+            ((found ? hits : misses)).fetch_add(1, std::memory_order_relaxed);
+            if ((hits + misses) % 20000 == 1)
+                Log("vr: turned-camera lookups: %u found, %u not", hits.load(), misses.load());
+            if (found)
+            {
+                memcpy(t_turn, found->rows, sizeof(t_turn));
+                memcpy(t_turnKey, key, sizeof(key));
+                turnChanged = true;
+            }
+        }
+    }
     const vr::Views& views = vr::CurrentViews();
     const uint64_t ps = g_vrProjectionSerial.load(std::memory_order_relaxed);
-    if (ps != t_projectionSerial || views.serial != t_viewSerial)
+    if (ps != t_projectionSerial || views.serial != t_viewSerial || turnChanged)
     {
         std::shared_lock read(g_vrProjectionMutex);
         t_p = g_vrProjection;
@@ -9682,7 +9726,7 @@ void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
         t_projectionSerial = ps, t_viewSerial = views.serial;
         for (int i = 0; i < 2; i++)
         {
-            vr::EyeMatrix(views.eye[i], t_p, worldScale, t_eye[i]);
+            vr::EyeMatrix(vr::TurnedEye(views.eye[i], t_turn), t_p, worldScale, t_eye[i]);
             vr::HudMatrix(views.eye[i], t_hud[i]);
         }
     }
@@ -12249,3 +12293,15 @@ std::string RendererDrawStats()
 void regpu::SetGameWidescreen(bool on) { g_gameWidescreen.store(on, std::memory_order_relaxed); }
 
 void RendererVrCamera(float rows[4][4]) { memcpy(rows, g_vrLastCamera, sizeof(g_vrLastCamera)); }
+
+bool regpu::VrHeadRotation(float rows[9]) { return vr::Enabled() && vr::HeadRotation(rows); }
+
+void regpu::VrCameraTurned(const float forward[3], const float rows[9])
+{
+    uint32_t key[3];
+    memcpy(key, forward, sizeof(key));
+    std::unique_lock write(g_vrTurnMutex);
+    VrTurn& t = g_vrTurns[g_vrTurnNext.fetch_add(1, std::memory_order_relaxed) % 64];
+    memcpy(t.key, key, sizeof(key));
+    memcpy(t.rows, rows, sizeof(t.rows));
+}

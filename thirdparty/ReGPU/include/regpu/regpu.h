@@ -168,6 +168,12 @@ void LogCrashContext();
 // The game draws its 3D view wider than 16:9 itself (a widescreen patch): ReGPU then leaves its
 // field of view alone instead of widening it (Hor+) at wide resolutions.
 void SetGameWidescreen(bool on);
+// VR. VrHeadRotation: the head relative to the seat, rows in the view's axes (x right, y up, z behind); false
+// without a headset. VrCameraTurned: a game that turns its own camera by the head (so that it culls and picks
+// detail for where the player looks) says so here, for the view-projection whose w row has this forward axis: the
+// eyes are then worked out from what it already turned. `forward` is that row's x, y, z exactly as drawn.
+bool VrHeadRotation(float rows[9]);
+void VrCameraTurned(const float forward[3], const float rows[9]);
 // Call when the game has stopped drawing (the window is closing): flushes the shader and pipeline caches.
 void SaveCaches();
 // The output (drawing) resolution while the game runs: Config's width and height at start. Taken at

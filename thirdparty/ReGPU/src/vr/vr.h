@@ -37,6 +37,10 @@ struct Views
     uint64_t serial = 0; // changes when the views do
 };
 const Views& CurrentViews();
+// The head (the eyes' mean orientation) relative to the seat, rows, x right, y up, z behind. False before the first located frame.
+bool HeadRotation(float rows[9]);
+// The eye as seen from a camera the game has already turned by `turned` (rows, same axes).
+Eye TurnedEye(const Eye& eye, const float turned[9]);
 
 // The game's projection in D3D clip space: x = sx vx + cx vz, y = sy vy + cy vz, z = a vz + b, w = k vz.
 struct Projection

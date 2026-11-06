@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,9 @@ XrView g_xrViews[2]{};
 Views g_views;
 std::atomic<bool> g_recentre{ true };
 XrPosef g_origin{ { 0, 0, 0, 1 }, { 0, 0, 0 } };
+std::mutex g_headMutex;
+float g_head[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+bool g_headValid = false;
 std::atomic<uint64_t> g_submitted{ 0 };
 
 // Where the renderer's thread spends a frame in the runtime (logged every 5 seconds).
@@ -169,6 +173,20 @@ void LocateViews()
     ToEye(g_xrViews[0], g_views.eye[0]);
     ToEye(g_xrViews[1], g_views.eye[1]);
     g_views.serial++;
+    {
+        // The head: halfway between the eyes' orientations (canted panels turn each eye outward).
+        const XrQuaternionf inv = Conjugate(g_origin.orientation);
+        const XrQuaternionf a = Multiply(inv, g_xrViews[0].pose.orientation), b = Multiply(inv, g_xrViews[1].pose.orientation);
+        const float sign = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0 ? -1.0f : 1.0f;
+        XrQuaternionf q{ a.x + sign * b.x, a.y + sign * b.y, a.z + sign * b.z, a.w + sign * b.w };
+        const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        q.x /= n, q.y /= n, q.z /= n, q.w /= n;
+        const XrVector3f x = Rotate(q, { 1, 0, 0 }), y = Rotate(q, { 0, 1, 0 }), z = Rotate(q, { 0, 0, 1 });
+        std::lock_guard lock(g_headMutex);
+        const float r[9] = { x.x, y.x, z.x, x.y, y.y, z.y, x.z, y.z, z.z };
+        memcpy(g_head, r, sizeof(r));
+        g_headValid = true;
+    }
 }
 
 void PollEvents()
@@ -383,6 +401,26 @@ void Start(ID3D12Device* device, ID3D12CommandQueue* queue)
 uint32_t EyeWidth() { return g_eyeW; }
 uint32_t EyeHeight() { return g_eyeH; }
 const Views& CurrentViews() { return g_views; }
+
+bool HeadRotation(float rows[9])
+{
+    std::lock_guard lock(g_headMutex);
+    memcpy(rows, g_head, sizeof(g_head));
+    return g_headValid;
+}
+
+Eye TurnedEye(const Eye& eye, const float t[9])
+{
+    // T^-1 applied to the eye's rotation and position: the eye as the turned camera sees it.
+    Eye e = eye;
+    const float* R = eye.rotation;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            e.rotation[r * 3 + c] = t[0 + r] * R[0 + c] + t[3 + r] * R[3 + c] + t[6 + r] * R[6 + c];
+    for (int r = 0; r < 3; r++)
+        e.position[r] = t[0 + r] * eye.position[0] + t[3 + r] * eye.position[1] + t[6 + r] * eye.position[2];
+    return e;
+}
 
 bool ProjectionFromViewProjection(const float m[4][4], Projection& p)
 {

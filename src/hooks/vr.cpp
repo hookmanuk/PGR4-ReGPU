@@ -15,6 +15,8 @@
 #include <mutex>
 #include <set>
 
+#include <regpu/regpu.h>
+
 #include "kernel/imports.h"
 #include "log.h"
 #include "memory.h"
@@ -38,25 +40,42 @@ void ApplyScreenShake()
 
 PPC_FUNC_IMPL(__imp__sub_827D4DB8);
 
-// sub_827D4DB8(out, camera, flag): the camera's view matrix, three rows, from its orientation and position.
+// sub_827D4DB8(out, camera, flag): the camera's world matrix, three rows: columns right, up, forward, position, from its
+// orientation and position. The main camera (82C91D00) comes back turned by the head, so everything that works from
+// it (culling, detail, billboards) follows where the player looks; the game's own camera logic keeps its orientation.
+// The eyes then only add what's left (regpu::VrCameraTurned). PGR4_VR_NO_TURN=1: not turned (A/B).
 PPC_FUNC(sub_827D4DB8)
 {
     const uint32_t out = ctx.r3.u32, camera = ctx.r4.u32;
     __imp__sub_827D4DB8(ctx, base);
-    static const bool trace = getenv("PGR4_VR_VIEW_TRACE") != nullptr;
-    if (!trace)
+    constexpr uint32_t kMainCamera = 0x82C91D00;
+    if (camera != kMainCamera || !GetSettings().vr)
         return;
-    static uint32_t calls = 0;
-    if (calls++ % 2000 == 0)
+    static const bool off = getenv("PGR4_VR_NO_TURN") != nullptr;
+    float h[9];
+    if (off || !regpu::VrHeadRotation(h))
+        return;
+    float m[12];
+    for (int i = 0; i < 12; i++)
     {
-        float m[12];
-        for (int i = 0; i < 12; i++)
-        {
-            const uint32_t v = LoadBE32(out + i * 4);
-            memcpy(&m[i], &v, 4);
-        }
-        Log("vr view: camera %08X lr %08X | %.4f %.4f %.4f %.3f | %.4f %.4f %.4f %.3f | %.4f %.4f %.4f %.3f", camera, uint32_t(ctx.lr), m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+        const uint32_t v = LoadBE32(out + i * 4);
+        memcpy(&m[i], &v, 4);
     }
+    // In the camera's axes (x right, y up, z forward) the head's z flips: g = s h s, s = diag(1, 1, -1).
+    const float g[9] = { h[0], h[1], -h[2], h[3], h[4], -h[5], -h[6], -h[7], h[8] };
+    float t[9];
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            t[r * 3 + c] = m[r * 4 + 0] * g[0 + c] + m[r * 4 + 1] * g[3 + c] + m[r * 4 + 2] * g[6 + c];
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+        {
+            uint32_t v;
+            memcpy(&v, &t[r * 3 + c], 4);
+            StoreBE32(out + (r * 4 + c) * 4, v);
+        }
+    const float forward[3] = { t[2], t[5], t[8] };
+    regpu::VrCameraTurned(forward, h);
 }
 
 PPC_FUNC_IMPL(__imp__sub_822C0638);
