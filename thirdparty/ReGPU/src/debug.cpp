@@ -40,6 +40,8 @@ bool RendererPsEditReady(uint64_t alias);
 std::string RendererDrawStats();
 uint32_t RendererLastFrameDraws();
 
+void RendererVrCamera(float rows[4][4]);
+
 namespace
 {
 using Clock = std::chrono::steady_clock;
@@ -357,6 +359,16 @@ std::string Handle(const std::string& line)
         return Ok("\"lines\":[" + out + "]");
     }
     // peek <hex address> <bytes>   poke <hex address> <hex bytes>   (guest addresses, raw big-endian memory)
+    // vrcam: the view-projection the last scene draw used (VR).
+    if (cmd == "vrcam")
+    {
+        float r[4][4];
+        RendererVrCamera(r);
+        char t[400];
+        snprintf(t, sizeof(t), "\"vp\":[%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g]", r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2],
+            r[1][3], r[2][0], r[2][1], r[2][2], r[2][3], r[3][0], r[3][1], r[3][2], r[3][3]);
+        return Ok(t);
+    }
     // findf <value> [tolerance]: guest addresses holding that float (big endian, 4-byte aligned), for finding game
     // state. findm <a> <b> <gap bytes> [tolerance]: addresses where a is followed by b, gap bytes on (a matrix's m00, m11).
     if (cmd == "findf" || cmd == "findm")

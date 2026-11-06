@@ -9631,6 +9631,7 @@ bool DebugSkipDraw(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
 vr::Projection g_vrProjection{ 1.0f, 1.0f, 0, 0, 1, -0.1f, 1 };
 std::shared_mutex g_vrProjectionMutex;
 std::atomic<uint64_t> g_vrProjectionSerial{ 1 };
+float g_vrLastCamera[4][4]; // the debug server's "vrcam"
 void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
 {
     static const uint32_t vpConstant = getenv("REGPU_VR_VP") ? uint32_t(atoi(getenv("REGPU_VR_VP"))) : 4u;
@@ -9646,7 +9647,9 @@ void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
     thread_local vr::Projection t_p{};
     thread_local uint64_t t_projectionSerial = 0, t_viewSerial = 0;
     thread_local float t_eye[2][4][4], t_hud[2][4][4];
-    if (vr::ProjectionFromViewProjection(rows, p) && p.sy / p.sx > 1.6f && p.sy / p.sx < 1.95f && std::fabs(p.k - 1.0f) < 0.01f)
+    // (A projection alone, with no view in it, is a 2D draw's: its positions come out flat.)
+    const bool noView = rows[0][1] == 0 && rows[0][2] == 0 && rows[1][0] == 0 && rows[1][2] == 0 && rows[3][0] == 0 && rows[3][1] == 0;
+    if (!noView && vr::ProjectionFromViewProjection(rows, p) && p.sy / p.sx > 1.6f && p.sy / p.sx < 1.95f && std::fabs(p.k - 1.0f) < 0.01f)
     {
         std::shared_lock read(g_vrProjectionMutex);
         const bool same = memcmp(&p, &g_vrProjection, sizeof(p)) == 0;
@@ -9655,15 +9658,20 @@ void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
         {
             std::unique_lock write(g_vrProjectionMutex);
             g_vrProjection = p;
-            static std::atomic<int> logged{ 0 };
-            if (logged++ < 40)
+            // The camera's lens, when it changes by more than a little (it zooms with speed).
+            static float loggedSy = 0;
+            if (std::fabs(p.sy - loggedSy) > 0.02f * p.sy)
+            {
+                loggedSy = p.sy;
                 Log("vr: game camera sx %.4f sy %.4f cx %.4f cy %.4f a %.6f b %.6f k %.4f (vs %016llx)", p.sx, p.sy, p.cx, p.cy, p.a, p.b, p.k, (unsigned long long)C().vsHash);
-            if (logged <= 40)
                 Log("vr: VP %.6g %.6g %.6g %.6g / %.6g %.6g %.6g %.6g / %.6g %.6g %.6g %.6g / %.6g %.6g %.6g %.6g", rows[0][0], rows[0][1], rows[0][2], rows[0][3],
                     rows[1][0], rows[1][1], rows[1][2], rows[1][3], rows[2][0], rows[2][1], rows[2][2], rows[2][3], rows[3][0], rows[3][1], rows[3][2], rows[3][3]);
+            }
             g_vrProjectionSerial.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    if (!noView)
+        memcpy(g_vrLastCamera, rows, sizeof(rows));
     const vr::Views& views = vr::CurrentViews();
     const uint64_t ps = g_vrProjectionSerial.load(std::memory_order_relaxed);
     if (ps != t_projectionSerial || views.serial != t_viewSerial)
@@ -12232,3 +12240,5 @@ std::string RendererDrawStats()
 }
 
 void regpu::SetGameWidescreen(bool on) { g_gameWidescreen.store(on, std::memory_order_relaxed); }
+
+void RendererVrCamera(float rows[4][4]) { memcpy(rows, g_vrLastCamera, sizeof(g_vrLastCamera)); }

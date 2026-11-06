@@ -267,10 +267,11 @@ bool Preinit()
     g_eyeW = views[0].recommendedImageRectWidth;
     g_eyeH = views[0].recommendedImageRectHeight;
     Log("vr: runtime system \"%s\", recommended eye %ux%u (max %ux%u)", props.systemName, g_eyeW, g_eyeH, views[0].maxImageRectWidth, views[0].maxImageRectHeight);
+    // (The runtime's maximum is advice: asked for by name, the swapchain is what decides.)
     if (const char* eye = getenv("REGPU_VR_EYE"))
         sscanf(eye, "%ux%u", &g_eyeW, &g_eyeH);
-    g_eyeW = std::min(g_eyeW, views[0].maxImageRectWidth) & ~1u;
-    g_eyeH = std::min(g_eyeH, views[0].maxImageRectHeight) & ~1u;
+    g_eyeW &= ~1u;
+    g_eyeH &= ~1u;
     XrGraphicsRequirementsD3D12KHR req{ XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR };
     if (!Ok(pxrGetD3D12GraphicsRequirementsKHR(g_instance, g_system, &req), "D3D12 requirements"))
         return false;
