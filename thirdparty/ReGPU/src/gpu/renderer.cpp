@@ -55,6 +55,7 @@
 #include "gpu/renderer.h"
 #include "gpu/shader_scan.h"
 #include "gpu/resolve_pack.h"
+#include "vr/vr.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -235,7 +236,13 @@ uint32_t SurfaceRows()
     }();
     return rows;
 }
-uint32_t SurfaceHeight() { return uint32_t((uint64_t(OutputHeight()) * SurfaceRows() + kHeight - 1) / kHeight); }
+float VrSmallScale();
+uint32_t SurfaceHeight()
+{
+    if (vr::Enabled())
+        return std::max(OutputHeight(), uint32_t(std::ceil(float(SurfaceRows()) * VrSmallScale())));
+    return uint32_t((uint64_t(OutputHeight()) * SurfaceRows() + kHeight - 1) / kHeight);
+}
 
 float PassScale()
 {
@@ -248,9 +255,21 @@ float PassScale()
             std::min(float(kWidth) / float(PassWidth()), float(SurfaceRows()) / float(PassHeight())) };
     return memo.result;
 }
-float ScaleY() { return float(OutputHeight()) / float(kHeight) * g_sceneScale * PassScale(); }
-float ScaleWide() { return float(OutputWidth()) / float(kWidth) * g_sceneScale * PassScale(); }
 bool WidePass() { return (gpureg::Get(0x2000 /* RB_SURFACE_INFO */) & 0x3FFF) == kWidth; }
+// VR: the eye is not 16:9. The main view's passes (pitch 1280) fill it on both axes; every other pass (shadow
+// maps, reflection faces, the blur chain) scales uniformly by this, however large the eye is.
+float VrSmallScale()
+{
+    static const float setting = getenv("REGPU_VR_SMALL_SCALE") ? float(atof(getenv("REGPU_VR_SMALL_SCALE"))) : 3.0f;
+    return std::min(setting, float(OutputWidth()) / float(kWidth));
+}
+float ScaleY()
+{
+    if (vr::Enabled() && !WidePass())
+        return VrSmallScale() * PassScale();
+    return float(OutputHeight()) / float(kHeight) * g_sceneScale * PassScale();
+}
+float ScaleWide() { return float(OutputWidth()) / float(kWidth) * g_sceneScale * PassScale(); }
 float ScaleX() { return WidePass() ? ScaleWide() : ScaleY(); }
 LONG HostX(LONG v) { return LONG(std::lround(double(v) * ScaleX())); }
 LONG HostY(LONG v) { return LONG(std::lround(double(v) * ScaleY())); }
@@ -263,7 +282,7 @@ D3D12_RECT ToHost(const D3D12_RECT& r)
 // extends horizontally by `extent` (1 + (wide - 1) x REGPU_WIDE_FOV%): 100 is full Hor+ (the
 // most side view, but rectilinear stretch at the edges grows with a wide camera); 0
 // keeps the 16:9 horizontal view and zooms in vertically instead.
-float OutputWide() { return float(OutputWidth()) * kHeight / (float(OutputHeight()) * kWidth); }
+float OutputWide() { return vr::Enabled() ? 1.0f : float(OutputWidth()) * kHeight / (float(OutputHeight()) * kWidth); }
 float ViewExtent()
 {
     static const float widePercent = [] {
@@ -389,6 +408,9 @@ struct ResolvedTexture
     // for titles that fetch the depth image with a colour format to read its stencil (see BlitResolve).
     ComPtr<ID3D12Resource> packed;
     uint32_t packedWidth = 0, packedHeight = 0;
+    // VR: the right eye's image and depth pack, when the pass was drawn in stereo (the left eye's are above).
+    ComPtr<ID3D12Resource> right, packedRight;
+    bool stereo = false;
     // Guest memory under the image when it was resolved (our resolves don't write it): if the title
     // later puts something else there (a CPU-made texture), the resolve is stale (see ResolvedFor).
     uint64_t memHash = 0, memChecked = 0;
@@ -1003,6 +1025,7 @@ struct SlotBinding
     uint32_t tinfo[4] = {};
     float tbias[4] = {};
     bool samplesResolve = false;
+    bool vrStereo = false; // the image differs by eye
 };
 // A cache valid for one frame: an open-addressed table whose slots carry the frame they were filled
 // in; a slot of another frame is empty, so a new frame starts with an empty table without clearing
@@ -1559,7 +1582,7 @@ void InitDepthBlit()
     params[0].DescriptorTable.pDescriptorRanges = &range;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[1].Constants.Num32BitValues = 6;
+    params[1].Constants.Num32BitValues = 7; // (the seventh: the surface's layer, VR)
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rs{};
     rs.NumParameters = 2;
@@ -1570,7 +1593,26 @@ void InitDepthBlit()
     Check(d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_r.blitRootSignature)),
         "CreateRootSignature(blit)");
 
-    static const char kSource[] = R"(
+    // VR: the blits read one layer of the surface.
+    const auto layered = [](std::string s) {
+        if (!vr::Enabled())
+            return s;
+        const auto all = [&](const std::string& from, const std::string& to) {
+            for (size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size())
+                s.replace(at, from.size(), to);
+        };
+        all("Texture2D<float> depthTex", "Texture2DArray<float> depthTex");
+        all("Texture2D<float4> colorTex", "Texture2DArray<float4> colorTex");
+        all("Texture2D<uint2> stencilTex", "Texture2DArray<uint2> stencilTex");
+        all("Texture2DMS<float, SAMPLES>", "Texture2DMSArray<float, SAMPLES>");
+        all("Texture2DMS<float4, SAMPLES>", "Texture2DMSArray<float4, SAMPLES>");
+        all("uint toGamma; };", "uint toGamma; uint layer; };");
+        all(".Load(int3(int2(pos.xy), 0))", ".Load(int4(int2(pos.xy), layer, 0))");
+        all("depthMs.Load(int2(pos.xy), 0)", "depthMs.Load(int3(int2(pos.xy), layer), 0)");
+        all("colorMs.Load(int2(pos.xy), i)", "colorMs.Load(int3(int2(pos.xy), layer), i)");
+        return s;
+    };
+    static const char kSourceText[] = R"(
 Texture2D<float> depthTex : register(t0);
 Texture2D<float4> colorTex : register(t0);
 cbuffer Blit : register(b0) { float scale; uint swapRB; uint clampDest; float destMin; float destMax; uint toGamma; };
@@ -1627,9 +1669,10 @@ float4 psColor(float4 pos : SV_Position) : SV_Target
     return swapRB ? c.bgra : c;
 }
 )";
+    const std::string kSource = layered(kSourceText);
     ComPtr<ID3DBlob> vs, ps;
-    Check(D3DCompile(kSource, sizeof(kSource) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, &error), "D3DCompile(blit vs)");
-    Check(D3DCompile(kSource, sizeof(kSource) - 1, nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, &error), "D3DCompile(blit ps)");
+    Check(D3DCompile(kSource.data(), kSource.size(), nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, &error), "D3DCompile(blit vs)");
+    Check(D3DCompile(kSource.data(), kSource.size(), nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, &error), "D3DCompile(blit ps)");
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = g_r.blitRootSignature.Get();
     pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
@@ -1648,14 +1691,14 @@ float4 psColor(float4 pos : SV_Position) : SV_Target
     Check(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&g_r.depthBlit)), "CreateGraphicsPipelineState(depth blit)");
     {
         ComPtr<ID3DBlob> psPack;
-        Check(D3DCompile(kSource, sizeof(kSource) - 1, nullptr, nullptr, nullptr, "psPack", "ps_5_0", 0, 0, &psPack, &error), "D3DCompile(blit psPack)");
+        Check(D3DCompile(kSource.data(), kSource.size(), nullptr, nullptr, nullptr, "psPack", "ps_5_0", 0, 0, &psPack, &error), "D3DCompile(blit psPack)");
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pack = pd;
         pack.PS = { psPack->GetBufferPointer(), psPack->GetBufferSize() };
         pack.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         Check(d->CreateGraphicsPipelineState(&pack, IID_PPV_ARGS(&g_r.depthPackBlit)), "CreateGraphicsPipelineState(depth pack blit)");
     }
     ComPtr<ID3DBlob> psColor;
-    Check(D3DCompile(kSource, sizeof(kSource) - 1, nullptr, nullptr, nullptr, "psColor", "ps_5_0", 0, 0, &psColor, &error), "D3DCompile(blit psColor)");
+    Check(D3DCompile(kSource.data(), kSource.size(), nullptr, nullptr, nullptr, "psColor", "ps_5_0", 0, 0, &psColor, &error), "D3DCompile(blit psColor)");
     pd.PS = { psColor->GetBufferPointer(), psColor->GetBufferSize() };
     pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     Check(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&g_r.colorBlit8)), "CreateGraphicsPipelineState(colour blit 8)");
@@ -1709,10 +1752,11 @@ float4 psColor(float4 pos : SV_Position) : SV_Target
     return swapRB ? c.bgra : c;
 }
 )";
+        const std::string msLayered = layered(msSource);
         ComPtr<ID3DBlob> msVs, msPs, msColor;
-        Check(D3DCompile(msSource.data(), msSource.size(), nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &msVs, &error), "D3DCompile(blit ms vs)");
-        Check(D3DCompile(msSource.data(), msSource.size(), nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &msPs, &error), "D3DCompile(blit ms depth)");
-        Check(D3DCompile(msSource.data(), msSource.size(), nullptr, nullptr, nullptr, "psColor", "ps_5_0", 0, 0, &msColor, &error), "D3DCompile(blit ms colour)");
+        Check(D3DCompile(msLayered.data(), msLayered.size(), nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &msVs, &error), "D3DCompile(blit ms vs)");
+        Check(D3DCompile(msLayered.data(), msLayered.size(), nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &msPs, &error), "D3DCompile(blit ms depth)");
+        Check(D3DCompile(msLayered.data(), msLayered.size(), nullptr, nullptr, nullptr, "psColor", "ps_5_0", 0, 0, &msColor, &error), "D3DCompile(blit ms colour)");
         pd.VS = { msVs->GetBufferPointer(), msVs->GetBufferSize() };
         pd.PS = { msPs->GetBufferPointer(), msPs->GetBufferSize() };
         pd.RTVFormats[0] = DXGI_FORMAT_R32_FLOAT;
@@ -2006,6 +2050,12 @@ void Init()
 
     InitPipelineLibrary(d);
     MapGuestMemory(d);
+    if (vr::Enabled())
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS o{};
+        d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o));
+        Log("renderer: VR layered rendering from the vertex shader: %s", o.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation ? "yes" : "NO");
+    }
 
     // Views for the EDRAM surfaces (created on first use).
     hd.NumDescriptors = kMaxSurfaces;
@@ -2154,7 +2204,7 @@ Renderer::Surface& GetSurface(bool depth, uint32_t base)
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     td.Width = OutputWidth();
     td.Height = SurfaceHeight();
-    td.DepthOrArraySize = 1;
+    td.DepthOrArraySize = vr::Enabled() ? 2 : 1; // VR: a layer an eye
     td.MipLevels = 1;
     td.SampleDesc.Count = g_msaa;
     D3D12_CLEAR_VALUE cv{};
@@ -2174,6 +2224,14 @@ Renderer::Surface& GetSurface(bool depth, uint32_t base)
         D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
         dsvDesc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         dsvDesc.ViewDimension = g_msaa > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+        if (vr::Enabled())
+        {
+            dsvDesc.ViewDimension = g_msaa > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+            if (g_msaa > 1)
+                dsvDesc.Texture2DMSArray.ArraySize = 2;
+            else
+                dsvDesc.Texture2DArray.ArraySize = 2;
+        }
         C().list->CreateDepthStencilView(g_r.device, s.resource.Get(), dsvDesc, s.view); // in order with the recorded commands
     }
     else
@@ -2186,6 +2244,18 @@ Renderer::Surface& GetSurface(bool depth, uint32_t base)
             "CreateCommittedResource(colour surface)"); CountCreate("colour surface");
         s.view = g_r.rtvHeap->GetCPUDescriptorHandleForHeapStart();
         s.view.ptr += SIZE_T(index) * g_r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        if (vr::Enabled())
+            g_r.device->CreateRenderTargetView(s.resource.Get(), [] {
+                static D3D12_RENDER_TARGET_VIEW_DESC d{};
+                d.Format = kColorFormat;
+                d.ViewDimension = g_msaa > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                if (g_msaa > 1)
+                    d.Texture2DMSArray.ArraySize = 2;
+                else
+                    d.Texture2DArray.ArraySize = 2;
+                return &d;
+            }(), s.view);
+        else
         C().list->CreateRenderTargetView(g_r.device, s.resource.Get(), s.view); // in order with the recorded commands
     }
     Log("renderer: EDRAM %s surface at base %03X", depth ? "depth" : "colour", base);
@@ -5108,7 +5178,7 @@ ID3D12Resource* GetCubeTexture(const TextureFetch& fetch, DXGI_FORMAT& format)
 // downsamples and resolves each level itself): levels 1+ follow each other
 // from the fetch constant's mip address, each padded to 32x32 texels and
 // 4 KB. Assembled into one mipmapped host texture every frame it is used.
-ID3D12Resource* ResolvedMipChain(const TextureFetch& fetch, const ResolvedTexture& level0)
+ID3D12Resource* ResolvedMipChain(const TextureFetch& fetch, const ResolvedTexture& level0, uint32_t eye = 0)
 {
     TextureScope textureScope;
     const uint32_t w = std::min(fetch.Width(), level0.width), h = std::min(fetch.Height(), level0.height);
@@ -5136,7 +5206,7 @@ ID3D12Resource* ResolvedMipChain(const TextureFetch& fetch, const ResolvedTextur
     const UINT count = UINT(levels.size());
     // One per shape too: a base fetched with two sizes or level counts in a frame recreated its chain
     // at each change (PGR4's races: 160 textures created a second).
-    auto& chain = g_r.mipChains[uint64_t(fetch.Address()) << 32 ^ (uint64_t(hw) << 18 ^ uint64_t(hh) << 4 ^ count) * 0x9E3779B1u ^ uint64_t(level0.format)];
+    auto& chain = g_r.mipChains[uint64_t(eye) << 63 ^ uint64_t(fetch.Address()) << 32 ^ (uint64_t(hw) << 18 ^ uint64_t(hh) << 4 ^ count) * 0x9E3779B1u ^ uint64_t(level0.format)];
     // Assembled again whenever one of its levels has been resolved since, not once per frame: a fetch
     // reads memory as it is at the draw (one title blurs a shadow in two transposed passes, both
     // resolved to level 0, and the chain built after the first was kept: the shadow came out
@@ -5176,7 +5246,7 @@ ID3D12Resource* ResolvedMipChain(const TextureFetch& fetch, const ResolvedTextur
     for (UINT i = 0; i <= count; i++)
     {
         b[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b[i].Transition.pResource = i < count ? levels[i]->resource.Get() : chain.resource.Get();
+        b[i].Transition.pResource = i < count ? (eye && levels[i]->right ? levels[i]->right.Get() : levels[i]->resource.Get()) : chain.resource.Get();
         b[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         b[i].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         b[i].Transition.StateAfter = i < count ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
@@ -5190,7 +5260,7 @@ ID3D12Resource* ResolvedMipChain(const TextureFetch& fetch, const ResolvedTextur
         dst.pResource = chain.resource.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dst.SubresourceIndex = i;
-        src.pResource = levels[i]->resource.Get();
+        src.pResource = eye && levels[i]->right ? levels[i]->right.Get() : levels[i]->resource.Get();
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         const D3D12_BOX box{ 0, 0, 0, std::min(std::max(hw >> i, 1u), levels[i]->hostWidth), std::min(std::max(hh >> i, 1u), levels[i]->hostHeight), 1 };
         C().list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
@@ -5255,6 +5325,21 @@ const ResolvedTexture* ResolvedFor(const TextureFetch& fetch)
     if (name && (strncmp(name, "DXT", 3) == 0 || strncmp(name, "DXN", 3) == 0 || strncmp(name, "CTX", 3) == 0))
         return nullptr;
     return ResolveCurrent(fetch.Address());
+}
+
+// VR: the right eye's copy of the image a fetch reads (null: the image is the same for both eyes).
+ID3D12Resource* VrRightTexture(const TextureFetch& fetch, ID3D12Resource* left)
+{
+    const ResolvedTexture* r = ResolvedFor(fetch);
+    if (!r || !r->stereo || !left)
+        return nullptr;
+    if (left == r->resource.Get())
+        return r->right.Get();
+    if (left == r->packed.Get())
+        return r->packedRight.Get();
+    // The left image is the mip chain built for this fetch.
+    TextureScope textureScope;
+    return ResolvedMipChain(fetch, *r, 1);
 }
 
 // The guest bytes a texture check hashes, and how densely.
@@ -6124,11 +6209,37 @@ void TransitionColor(D3D12_RESOURCE_STATES to)
     C().colorState = to;
 }
 
+// VR: which passes hold both eyes. The main view's (pitch 1280) always; any other once a draw in it samples an
+// image resolved in stereo (the blur chain). Very small passes stay one image, read from the left eye: the
+// exposure chain, whose answer must be the same for both eyes.
+constexpr uint32_t kVrMonoPitch = 128;
+// By surface (colour base and row width), the frame a stereo draw last went into it. The surface's own key is
+// kept beside it: passes that merely hashed alike must not count.
+struct VrPassMark
+{
+    std::atomic<uint64_t> value{ 0 }; // key << 40 | frame + 1
+};
+VrPassMark g_vrStereoPass[0x1000];
+VrPassMark& VrPassSlot() { return g_vrStereoPass[(C().colorBase * 0x9E3779B1u) >> 20]; }
+void VrMarkPassStereo() { VrPassSlot().value.store(uint64_t(C().colorBase) << 40 | ((g_r.frame + 1) & 0xFFFFFFFFFFull), std::memory_order_relaxed); }
+bool VrPassStereo()
+{
+    if (!vr::Enabled())
+        return false;
+    if (WidePass())
+        return true;
+    if ((gpureg::Get(RB_SURFACE_INFO) & 0x3FFF) <= kVrMonoPitch)
+        return false;
+    // (Last frame's answer counts: a draw in such a pass that samples only one-image textures reaches both layers too.)
+    const uint64_t v = VrPassSlot().value.load(std::memory_order_relaxed);
+    return v >> 40 == (uint64_t(C().colorBase) & 0xFFFFFF) && (v & 0xFFFFFFFFFFull) >= g_r.frame;
+}
+
 // Draws the resolve rectangle of the colour (or depth) buffer into the
 // destination's host texture at the same pixels, converting the format and
 // scaling colour by the resolve's exponent bias.
 // Makes `dest` the variant of that size and format (an earlier one from its spares, or new).
-void EnsureResolved(ResolvedTexture& dest, uint32_t width, uint32_t height, uint32_t hostWidth, uint32_t hostHeight, DXGI_FORMAT format)
+void EnsureResolved(ResolvedTexture& dest, uint32_t width, uint32_t height, uint32_t hostWidth, uint32_t hostHeight, DXGI_FORMAT format, bool stereo = false)
 {
     auto swapVariant = [](ResolvedTexture& a, ResolvedTexture& b) {
         std::swap(a.resource, b.resource);
@@ -6140,6 +6251,8 @@ void EnsureResolved(ResolvedTexture& dest, uint32_t width, uint32_t height, uint
         std::swap(a.serial, b.serial);
         std::swap(a.format, b.format);
         std::swap(a.swapped, b.swapped);
+        std::swap(a.right, b.right);
+        std::swap(a.stereo, b.stereo);
     };
     if (!dest.resource || dest.width != width || dest.height != height || dest.hostWidth != hostWidth || dest.hostHeight != hostHeight ||
         dest.format != format)
@@ -6193,6 +6306,18 @@ void EnsureResolved(ResolvedTexture& dest, uint32_t width, uint32_t height, uint
             dest.swapped = false;
         }
     }
+    // VR: a pass drawn in stereo keeps its right eye in a twin of the same shape.
+    if (stereo && !dest.right)
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td = dest.resource->GetDesc();
+        Check(g_r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&dest.right)),
+            "CreateCommittedResource(resolve, right eye)");
+        CountCreate("resolve");
+    }
+    dest.stereo = stereo;
 }
 
 // destRange: the destination's fixed-point range after the scale (the 16-bit integer range for the
@@ -6225,7 +6350,8 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     static LiveSwitch roundSize("REGPU_ROUND_RESOLVE_SIZE");
     const uint32_t hostWidth = roundSize ? uint32_t(HostX(LONG(width))) : std::max(1u, uint32_t(double(width) * ScaleX() + 1e-3));
     const uint32_t hostHeight = roundSize ? uint32_t(HostY(LONG(height))) : std::max(1u, uint32_t(double(height) * ScaleY() + 1e-3));
-    EnsureResolved(dest, width, height, hostWidth, hostHeight, format);
+    const bool stereo = VrPassStereo();
+    EnsureResolved(dest, width, height, hostWidth, hostHeight, format, stereo);
     if (RendererTracing())
         Log("resolve: -> %08X %ux%u as %ux%u host (scale %.3f x %.3f, texture %ux%u)", base, width, height, hostWidth, hostHeight, ScaleX(), ScaleY(),
             dest.hostWidth, dest.hostHeight);
@@ -6247,20 +6373,31 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     if (sr.right <= sr.left || sr.bottom <= sr.top || f.descriptorsUsed >= kDescriptorsPerFrame)
         return;
 
+    for (UINT eye = 0; eye < (stereo ? 2u : 1u); eye++)
+    {
+    ID3D12Resource* const destImage = eye ? dest.right.Get() : dest.resource.Get();
     const UINT slot = f.descriptorBase + f.descriptorsUsed++;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format = depth ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : kColorFormat;
     srv.ViewDimension = g_msaa > 1 ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels = 1;
+    if (vr::Enabled())
+    {
+        srv.ViewDimension = g_msaa > 1 ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY : D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        if (g_msaa > 1)
+            srv.Texture2DMSArray.ArraySize = 2;
+        else
+            srv.Texture2DArray = { 0, 1, 0, 2, 0, 0.0f };
+    }
     g_r.device->CreateShaderResourceView(depth ? C().depth.Get() : C().color.Get(), &srv, Cpu(g_r.srvHeap.Get(), slot, g_r.srvStride));
     const auto rtv = g_r.blitRtvHeap->GetCPUDescriptorHandleForHeapStart();
-    C().list->CreateRenderTargetView(g_r.device, dest.resource.Get(), rtv); // in order with the recorded commands
+    C().list->CreateRenderTargetView(g_r.device, destImage, rtv); // in order with the recorded commands
 
     D3D12_RESOURCE_BARRIER b[2]{};
     UINT barriers = 1;
     b[0].Type = b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b[0].Transition.pResource = dest.resource.Get();
+    b[0].Transition.pResource = destImage;
     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     if (depth)
@@ -6286,6 +6423,7 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     const uint32_t blitConstants[6] = { std::bit_cast<uint32_t>(scale), uint32_t(swapRB), uint32_t(destRange != nullptr),
         std::bit_cast<uint32_t>(destRange ? destRange[0] : 0.0f), std::bit_cast<uint32_t>(destRange ? destRange[1] : 0.0f), uint32_t(toGamma) };
     C().list->SetGraphicsRoot32BitConstants(1, 6, blitConstants, 0);
+    C().list->SetGraphicsRoot32BitConstants(1, 1, &eye, 6);
     // Width and height stay in game pixels (the size the title knows); the texture and the
     // rectangle are scaled.
     const D3D12_VIEWPORT vp{ 0, 0, float(hostWidth), float(hostHeight), 0, 1 };
@@ -6300,10 +6438,12 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     static LiveSwitch noDepthPack("REGPU_NO_DEPTH_PACK");
     if (depth && !ms && !noDepthPack && f.descriptorsUsed + 2 <= kDescriptorsPerFrame)
     {
-        if (!dest.packed || dest.packedWidth != hostWidth || dest.packedHeight != hostHeight)
+        ComPtr<ID3D12Resource>& packedImage = eye ? dest.packedRight : dest.packed;
+        if (!packedImage || dest.packedWidth != hostWidth || dest.packedHeight != hostHeight || (eye == 0 && stereo && dest.packedRight &&
+            dest.packedRight->GetDesc().Width != hostWidth))
         {
-            if (dest.packed)
-                Frame().garbage.push_back(std::move(dest.packed));
+            if (packedImage)
+                Frame().garbage.push_back(std::move(packedImage));
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC td{};
@@ -6316,29 +6456,32 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
             td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             if (SUCCEEDED(g_r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&dest.packed))))
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&packedImage))))
             {
                 CountCreate("depth pack");
                 dest.packedWidth = hostWidth;
                 dest.packedHeight = hostHeight;
             }
         }
-        if (dest.packed)
+        if (packedImage)
         {
             const UINT pslot = f.descriptorBase + f.descriptorsUsed;
             f.descriptorsUsed += 2;
             D3D12_SHADER_RESOURCE_VIEW_DESC dv = srv;
             g_r.device->CreateShaderResourceView(C().depth.Get(), &dv, Cpu(g_r.srvHeap.Get(), pslot, g_r.srvStride));
             dv.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+            if (vr::Enabled())
+                dv.Texture2DArray.PlaneSlice = 1;
+            else
             dv.Texture2D.PlaneSlice = 1;
             g_r.device->CreateShaderResourceView(C().depth.Get(), &dv, Cpu(g_r.srvHeap.Get(), pslot + 1, g_r.srvStride));
             D3D12_RESOURCE_BARRIER pb{};
             pb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            pb.Transition.pResource = dest.packed.Get();
+            pb.Transition.pResource = packedImage.Get();
             pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             pb.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
             C().list->ResourceBarrier(1, &pb);
-            C().list->CreateRenderTargetView(g_r.device, dest.packed.Get(), rtv);
+            C().list->CreateRenderTargetView(g_r.device, packedImage.Get(), rtv);
             C().list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
             C().list->SetPipelineState(g_r.depthPackBlit.Get());
             C().list->SetGraphicsRootDescriptorTable(0, Gpu(g_r.srvHeap.Get(), pslot, g_r.srvStride));
@@ -6354,6 +6497,7 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
     C().list->ResourceBarrier(barriers, b);
     TransitionColor(D3D12_RESOURCE_STATE_RENDER_TARGET);
+    } // eye
     // Back to the main targets and root signature.
     C().list->OMSetRenderTargets(1, &C().rtv, FALSE, &C().dsv);
     C().list->SetGraphicsRootSignature(g_r.rootSignature.Get());
@@ -6684,7 +6828,7 @@ ComPtr<ID3D12Resource> g_enhanceOut; // enhanced lighting output (Settings::enha
 
 // Returns the graded copy of `image` (in COPY_SOURCE state), or null to show it as is. `pwl`: the
 // front buffer is k_2_10_10_10, so the display uses the PWL ramp. REGPU_NO_GAMMA_PWL=1: always the table.
-ID3D12Resource* GradeFrontBuffer(ID3D12Resource* image, bool pwl)
+ID3D12Resource* GradeFrontBuffer(ID3D12Resource* image, bool pwl, uint32_t eye = 0)
 {
     static LiveSwitch off("REGPU_NO_GAMMA"), noPwl("REGPU_NO_GAMMA_PWL");
     pwl = pwl && !noPwl && g_gammaPwlSet.load(std::memory_order_relaxed);
@@ -6726,14 +6870,16 @@ ID3D12Resource* GradeFrontBuffer(ID3D12Resource* image, bool pwl)
     FrameResources& f = Frame();
     if (f.descriptorsUsed + 2 > kDescriptorsPerFrame)
         return nullptr;
-    if (!g_gammaOut || g_gammaOut->GetDesc().Width != desc.Width || g_gammaOut->GetDesc().Height != desc.Height)
+    static ComPtr<ID3D12Resource> gammaRight;
+    ComPtr<ID3D12Resource>& gammaOut = eye ? gammaRight : g_gammaOut;
+    if (!gammaOut || gammaOut->GetDesc().Width != desc.Width || gammaOut->GetDesc().Height != desc.Height)
     {
         D3D12_RESOURCE_DESC td = desc;
         td.MipLevels = 1;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        RetireTexture(std::move(g_gammaOut));
-        g_gammaOut = CreateTexture(td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "gamma");
+        RetireTexture(std::move(gammaOut));
+        gammaOut = CreateTexture(td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "gamma");
     }
     const UINT slots = f.descriptorBase + f.descriptorsUsed;
     f.descriptorsUsed += 2;
@@ -6746,7 +6892,7 @@ ID3D12Resource* GradeFrontBuffer(ID3D12Resource* image, bool pwl)
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    g_r.device->CreateUnorderedAccessView(g_gammaOut.Get(), nullptr, &uav, Cpu(g_r.srvHeap.Get(), slots + 1, g_r.srvStride));
+    g_r.device->CreateUnorderedAccessView(gammaOut.Get(), nullptr, &uav, Cpu(g_r.srvHeap.Get(), slots + 1, g_r.srvStride));
     uint32_t c[24] = {};
     memcpy(c, points, sizeof(points));
     c[20] = uint32_t(desc.Width);
@@ -6759,12 +6905,12 @@ ID3D12Resource* GradeFrontBuffer(ID3D12Resource* image, bool pwl)
     C().list->Dispatch(UINT((desc.Width + 7) / 8), (desc.Height + 7) / 8, 1);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = g_gammaOut.Get();
+    b.Transition.pResource = gammaOut.Get();
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     C().list->ResourceBarrier(1, &b);
     g_drawState.Invalidate(); // the compute pipeline replaced the draw's
-    return g_gammaOut.Get();
+    return gammaOut.Get();
 }
 
 // Enhanced lighting (Settings::enhance): the frame through the local-contrast pass. `image` is
@@ -9479,6 +9625,79 @@ bool DebugSkipDraw(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     return false;
 }
 
+// VR: the eyes' matrices for this draw, from the game's camera (a perspective view-projection in the vertex
+// constants named by REGPU_VR_VP, default c4). The camera holds for the frame; draws whose constants at that
+// place are something else use the last camera seen.
+vr::Projection g_vrProjection{ 1.0f, 1.0f, 0, 0, 1, -0.1f, 1 };
+std::shared_mutex g_vrProjectionMutex;
+std::atomic<uint64_t> g_vrProjectionSerial{ 1 };
+void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
+{
+    static const uint32_t vpConstant = getenv("REGPU_VR_VP") ? uint32_t(atoi(getenv("REGPU_VR_VP"))) : 4u;
+    static const float worldScale = getenv("REGPU_VR_WORLD_SCALE") ? float(atof(getenv("REGPU_VR_WORLD_SCALE"))) : 1.0f;
+    const auto* file = reinterpret_cast<const uint32_t*>(gpureg::File()) + gpureg::AluConstants + vpConstant * 4;
+    float rows[4][4];
+    for (int i = 0; i < 16; i++)
+    {
+        const uint32_t v = __builtin_bswap32(file[i]);
+        memcpy(&rows[i / 4][i % 4], &v, 4);
+    }
+    vr::Projection p;
+    thread_local vr::Projection t_p{};
+    thread_local uint64_t t_projectionSerial = 0, t_viewSerial = 0;
+    thread_local float t_eye[2][4][4], t_hud[2][4][4];
+    if (vr::ProjectionFromViewProjection(rows, p) && p.sy / p.sx > 1.6f && p.sy / p.sx < 1.95f && std::fabs(p.k - 1.0f) < 0.01f)
+    {
+        std::shared_lock read(g_vrProjectionMutex);
+        const bool same = memcmp(&p, &g_vrProjection, sizeof(p)) == 0;
+        read.unlock();
+        if (!same)
+        {
+            std::unique_lock write(g_vrProjectionMutex);
+            g_vrProjection = p;
+            static std::atomic<int> logged{ 0 };
+            if (logged++ < 40)
+                Log("vr: game camera sx %.4f sy %.4f cx %.4f cy %.4f a %.6f b %.6f k %.4f (vs %016llx)", p.sx, p.sy, p.cx, p.cy, p.a, p.b, p.k, (unsigned long long)C().vsHash);
+            if (logged <= 40)
+                Log("vr: VP %.6g %.6g %.6g %.6g / %.6g %.6g %.6g %.6g / %.6g %.6g %.6g %.6g / %.6g %.6g %.6g %.6g", rows[0][0], rows[0][1], rows[0][2], rows[0][3],
+                    rows[1][0], rows[1][1], rows[1][2], rows[1][3], rows[2][0], rows[2][1], rows[2][2], rows[2][3], rows[3][0], rows[3][1], rows[3][2], rows[3][3]);
+            g_vrProjectionSerial.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const vr::Views& views = vr::CurrentViews();
+    const uint64_t ps = g_vrProjectionSerial.load(std::memory_order_relaxed);
+    if (ps != t_projectionSerial || views.serial != t_viewSerial)
+    {
+        std::shared_lock read(g_vrProjectionMutex);
+        t_p = g_vrProjection;
+        read.unlock();
+        t_projectionSerial = ps, t_viewSerial = views.serial;
+        for (int i = 0; i < 2; i++)
+        {
+            vr::EyeMatrix(views.eye[i], t_p, worldScale, t_eye[i]);
+            vr::HudMatrix(views.eye[i], t_hud[i]);
+        }
+    }
+    memcpy(eye, t_eye, sizeof(t_eye));
+    memcpy(hud, t_hud, sizeof(t_hud));
+}
+// The flat draws that go in the HUD's box (REGPU_VR_HUD_VS: vertex shader hashes, comma-separated; empty: all
+// flat draws that don't sample the frame). The rest stay where they are on each eye (post-processing).
+bool VrIsHudDraw(uint64_t vs, uint64_t)
+{
+    static const std::vector<uint64_t> list = [] {
+        std::vector<uint64_t> v;
+        for (const char* p = getenv("REGPU_VR_HUD_VS"); p && *p;)
+        {
+            char* end = nullptr;
+            v.push_back(strtoull(p, &end, 16));
+            p = *end ? end + 1 : end;
+        }
+        return v;
+    }();
+    return list.empty() || std::find(list.begin(), list.end(), vs) != list.end();
+}
+
 void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
 {
     Section(0);
@@ -9772,6 +9991,10 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         float vdepth[4];     // x: the polygon offset's constant part (hlsl.cpp vdepth)
         float vwide[4];      // x: Hor+ factor (see hlsl.cpp)
         float vjitter[4];     // motion-vector variants: this frame's jitter (NDC)
+        // VR only (hlsl.cpp VrPatch; not written otherwise).
+        float veye[2][4][4];
+        float vhud[2][4][4];
+        float vclip[4];
     };
     struct PSConstants
     {
@@ -9783,7 +10006,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         uint32_t tinfo[32][4];
         float tbias[32][4];
     };
-    const UINT64 vsOffset = RingAlloc(sizeof(VSConstants)), psOffset = RingAlloc(sizeof(PSConstants));
+    const size_t vsConstantsSize = vr::Enabled() ? sizeof(VSConstants) : offsetof(VSConstants, veye);
+    const UINT64 vsOffset = RingAlloc(vsConstantsSize), psOffset = RingAlloc(sizeof(PSConstants));
     if (vsOffset == ~0ull || psOffset == ~0ull)
     {
         TraceSkip("ring full", initiator);
@@ -10157,6 +10381,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         memset(pc->tinfo, 0, clear * sizeof(pc->tinfo[0]));
         memset(pc->tbias, 0, clear * sizeof(pc->tbias[0]));
     }
+    bool vrSamplesStereo = false;
     if (g_bindingsFrame != g_r.frame || g_bindingsEpoch != g_resolveEpoch)
     {
         if (!g_bindings)
@@ -10178,6 +10403,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             memcpy(pc->tinfo[slot], memo.tinfo, sizeof(memo.tinfo));
             memcpy(pc->tbias[slot], memo.tbias, sizeof(memo.tbias));
             g_drawSamplesResolve |= memo.samplesResolve;
+            vrSamplesStereo |= memo.vrStereo;
             continue;
         }
         const bool samplesBefore = g_drawSamplesResolve;
@@ -10279,7 +10505,17 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         // (from the FM4 port). REGPU_NO_LOD_BIAS=1 (live): the fetch's bias alone.
         static LiveSwitch noLodBias("REGPU_NO_LOD_BIAS");
         tb[0] = fetch.LodBias() + (g_sceneScale < 1.0f && !noLodBias ? std::log2(g_sceneScale) : 0.0f);
-        memcpy(&tb[1], &index, 4);
+        uint32_t descriptors = index;
+        memo.vrStereo = false;
+        if (vr::Enabled())
+        {
+            // Low 16 bits the left eye's descriptor, high 16 the right's (hlsl.cpp VrTexture).
+            ID3D12Resource* right = VrRightTexture(fetch, texture);
+            descriptors = index | (right ? BindlessIndex(right, format, kind) : index) << 16;
+            memo.vrStereo = right != nullptr;
+            vrSamplesStereo |= memo.vrStereo;
+        }
+        memcpy(&tb[1], &descriptors, 4);
         // A resolved texture is as wide as the pitch it was resolved with; the fetch
         // constant may declare a narrower image inside it (e.g. 163 of 192 columns):
         // the shader scales UVs so 0..1 spans the declared image, not the padding.
@@ -10342,6 +10578,18 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // HUD and menus sample ordinary textures; full-screen layers sample resolved targets
     // and must keep spanning the width (squeezing them warped the image outside 16:9).
     vc->vwide[3] = g_drawSamplesResolve ? 0.0f : 1.0f;
+    // VR: both eyes in this draw, or one image?
+    const bool vrStereoDraw = vr::Enabled() && !g_occlusionOpen &&
+        (WidePass() || ((vrSamplesStereo || VrPassStereo()) && (gpureg::Get(RB_SURFACE_INFO) & 0x3FFF) > kVrMonoPitch));
+    if (vrStereoDraw && !WidePass())
+        VrMarkPassStereo();
+    bool vrHud = false;
+    if (vrStereoDraw && WidePass())
+    {
+        vrHud = VrIsHudDraw(C().vsHash, C().psHash) && !g_drawSamplesResolve;
+        VrDrawMatrices(vc->veye, vc->vhud);
+        vc->info[1] |= 256u | (vrHud ? 512u : 0u);
+    }
 
     Section(5);
     // Viewport. The viewport transform happens in the vertex shader; D3D maps 1:1.
@@ -10410,6 +10658,13 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         return;
     }
     D3D12_RECT hostScissor = ToHost(scissor);
+    if (vrHud)
+    {
+        // The box moves with the seat, the scissor with it: clip distances against the game's own rectangle.
+        vc->vclip[0] = float(scissor.left) / kWidth * 2 - 1, vc->vclip[1] = float(scissor.right) / kWidth * 2 - 1;
+        vc->vclip[2] = 1 - float(scissor.bottom) / kHeight * 2, vc->vclip[3] = 1 - float(scissor.top) / kHeight * 2;
+        hostScissor = { 0, 0, LONG(OutputWidth()), LONG(OutputHeight()) };
+    }
     if (TileMerge::LaterClear& lc = TileMerge::g_laterClear; lc.pending[3] > lc.pending[1])
     {
         const D3D12_RECT rows = ToHost(D3D12_RECT{ lc.pending[0], lc.pending[1], lc.pending[2], lc.pending[3] });
@@ -10574,7 +10829,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         };
         if (fullBlocks)
         {
-            put(vcRing, vc, vsFrom, sizeof(VSConstants));
+            put(vcRing, vc, vsFrom, vsConstantsSize);
             put(pcRing, pc, psFrom, sizeof(PSConstants));
         }
         else
@@ -10588,7 +10843,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             put(vcRing, vc, offsetof(VSConstants, vf), offsetof(VSConstants, vf) + fetches * sizeof(vc->vf[0]));
             put(vcRing, vc, offsetof(VSConstants, info), offsetof(VSConstants, vfl));
             put(vcRing, vc, offsetof(VSConstants, vfl), offsetof(VSConstants, vfl) + layouts * sizeof(vc->vfl[0]));
-            put(vcRing, vc, offsetof(VSConstants, vuser), sizeof(VSConstants));
+            put(vcRing, vc, offsetof(VSConstants, vuser), vsConstantsSize);
             put(pcRing, pc, psFrom, offsetof(PSConstants, tinfo));
             put(pcRing, pc, offsetof(PSConstants, tinfo), offsetof(PSConstants, tinfo) + slots * sizeof(pc->tinfo[0]));
             put(pcRing, pc, offsetof(PSConstants, tbias), offsetof(PSConstants, tbias) + slots * sizeof(pc->tbias[0]));
@@ -10792,10 +11047,11 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             C().list->IASetIndexBuffer(&indexView);
         }
         auto issue = [&] {
+            const UINT instances = vrStereoDraw ? 2 : 1;
             if (indexedCount)
-                C().list->DrawIndexedInstanced(indexedCount, 1, 0, 0, 0);
+                C().list->DrawIndexedInstanced(indexedCount, instances, 0, 0, 0);
             else
-                C().list->DrawInstanced(directIndex ? directVertices : UINT(list.size()), 1, 0, 0);
+                C().list->DrawInstanced(directIndex ? directVertices : UINT(list.size()), instances, 0, 0);
         };
         if (coveragePso)
         {
@@ -11427,6 +11683,51 @@ void PrecompileAll()
     Log("static shaders: %zu compiled in %.1f s (%zu found in memory meanwhile)", compiling.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - compileStart).count(), compiling.size() - size_t(toCompile));
 }
 
+// VR: `left` (the frame the window shows, graded) and the right eye's image (not graded yet), both to the
+// runtime's images. All in COPY_SOURCE when copied; `right` goes back to shader resource after.
+void VrCopyEyes(ID3D12Resource* left, ID3D12Resource* right, bool pwl)
+{
+    vr::EyeTargets targets;
+    if (!vr::AcquireEyeTargets(targets))
+        return;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.pResource = right;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    C().list->ResourceBarrier(1, &b);
+    ID3D12Resource* gradedRight = GradeFrontBuffer(right, pwl, 1);
+    ID3D12Resource* images[2] = { left, gradedRight ? gradedRight : right };
+    for (int i = 0; i < 2; i++)
+    {
+        D3D12_RESOURCE_BARRIER t = b;
+        t.Transition.pResource = targets.image[i];
+        t.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        t.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        C().list->ResourceBarrier(1, &t);
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        dst.pResource = targets.image[i];
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = images[i];
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        C().list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+        C().list->ResourceBarrier(1, &t);
+    }
+    if (gradedRight)
+    {
+        b.Transition.pResource = gradedRight;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        C().list->ResourceBarrier(1, &b);
+    }
+    b.Transition.pResource = right;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    C().list->ResourceBarrier(1, &b);
+}
+
 void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
 {
     if (regpu::GetHost().onSwap)
@@ -11476,6 +11777,9 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
         if (ID3D12Resource* enhanced = EnhanceFrontBuffer(shown))
             shown = enhanced;
     const bool presenting = fromResolve && PresenterRecordCopy(C().list->Real(), shown, overlay, kOverlayW, kOverlayH);
+    // VR: the frame's eyes to the runtime's images.
+    if (vr::Enabled() && fromResolve && it->second.stereo && it->second.right)
+        VrCopyEyes(shown, it->second.right.Get(), it->second.guestFormat == 7);
     {
         const uint64_t traceFrame = TraceFrame();
         if (traceFrame && g_r.frame + 1 == traceFrame)
@@ -11598,6 +11902,14 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
         for (auto& [base, r] : g_r.resolved)
         {
             add(base, r, 0);
+            if (r.right)
+            {
+                // VR: the right eye's copy, as variant 100.
+                ResolvedTexture rightEye;
+                rightEye.resource = r.right;
+                rightEye.hostWidth = r.hostWidth, rightEye.hostHeight = r.hostHeight, rightEye.format = r.format;
+                add(base, rightEye, 100);
+            }
             int v = 1;
             for (ResolvedTexture& spare : r.spares)
                 add(base, spare, v++);
@@ -11652,6 +11964,7 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     C().list->Close();
     ID3D12CommandList* lists[] = { C().list->Real() };
     SubmitLists(1, lists);
+    vr::Submit();
     if (presenting)
         PresenterPresent();
     Frame().fence = g_r.nextFence++;

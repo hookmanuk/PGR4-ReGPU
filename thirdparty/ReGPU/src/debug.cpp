@@ -357,6 +357,48 @@ std::string Handle(const std::string& line)
         return Ok("\"lines\":[" + out + "]");
     }
     // peek <hex address> <bytes>   poke <hex address> <hex bytes>   (guest addresses, raw big-endian memory)
+    // findf <value> [tolerance]: guest addresses holding that float (big endian, 4-byte aligned), for finding game
+    // state. findm <a> <b> <gap bytes> [tolerance]: addresses where a is followed by b, gap bytes on (a matrix's m00, m11).
+    if (cmd == "findf" || cmd == "findm")
+    {
+        float a = 0, b = 0, tolerance = 1e-4f;
+        uint32_t gap = 0;
+        in >> a;
+        if (cmd == "findm")
+            in >> b >> gap;
+        in >> tolerance;
+        const auto read = [](const uint32_t* w) {
+            const uint32_t v = __builtin_bswap32(*w);
+            float f;
+            memcpy(&f, &v, 4);
+            return f;
+        };
+        std::string list;
+        int found = 0;
+        uint64_t at = 0x40000000;
+        while (at < 0x90000000ull && found < 400)
+        {
+            MEMORY_BASIC_INFORMATION mi{};
+            if (!VirtualQuery(g_base + at, &mi, sizeof(mi)))
+                break;
+            const uint64_t end = uint64_t(static_cast<uint8_t*>(mi.BaseAddress) - g_base) + mi.RegionSize;
+            if (mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE)))
+                for (uint64_t q = at; q + 4 + gap <= end && found < 400; q += 4)
+                {
+                    const uint32_t* w = reinterpret_cast<const uint32_t*>(g_base + q);
+                    if (!(fabsf(read(w) - a) <= tolerance)) // (NaN fails too)
+                        continue;
+                    if (cmd == "findm" && !(fabsf(read(reinterpret_cast<const uint32_t*>(g_base + q + gap)) - b) <= tolerance))
+                        continue;
+                    char t[16];
+                    snprintf(t, sizeof(t), "%s\"%08X\"", found ? "," : "", uint32_t(q));
+                    list += t;
+                    found++;
+                }
+            at = end;
+        }
+        return Ok("\"found\":[" + list + "]");
+    }
     if (cmd == "peek" || cmd == "poke")
     {
         std::string a, data;

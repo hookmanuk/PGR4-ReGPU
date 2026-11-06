@@ -1,0 +1,68 @@
+#pragma once
+// VR: an OpenXR session on ReGPU's D3D12 device. One pass draws both eyes into 2-layer EDRAM surfaces
+// (renderer.cpp: each draw twice, the vertex shader picking the layer and the eye's matrix). The game keeps
+// drawing its own view; the eye's view comes in as a transform of its clip space, so its shaders need nothing.
+// REGPU_VR=1 turns it on. REGPU_VR_EYE=WxH overrides the runtime's recommended eye size.
+#include <cstdint>
+
+struct ID3D12Device;
+struct ID3D12CommandQueue;
+struct ID3D12Resource;
+
+namespace vr
+{
+bool Enabled();
+// Before the D3D12 device: the instance and system. Sets Config's output size to the eye size and its user
+// folder to <userDir>/vr (the VR shaders are their own build). False (flat) when no runtime answers.
+bool Preinit();
+// The adapter the runtime wants the device on (false: any). `luid` is a LUID*.
+bool AdapterLuid(void* luid);
+// After the device: the session, spaces and swapchains.
+void Start(ID3D12Device* device, ID3D12CommandQueue* queue);
+
+uint32_t EyeWidth();
+uint32_t EyeHeight();
+
+// An eye's view for the frame being drawn, seen from the seat, in the view's axes (x right, y up, -z ahead),
+// in metres, relative to the recentred head.
+struct Eye
+{
+    float rotation[9]; // eye to seat, rows
+    float position[3]; // the eye in the seat's axes
+    float tanLeft, tanRight, tanUp, tanDown;
+};
+struct Views
+{
+    Eye eye[2];
+    uint64_t serial = 0; // changes when the views do
+};
+const Views& CurrentViews();
+
+// The game's projection in D3D clip space: x = sx vx + cx vz, y = sy vy + cy vz, z = a vz + b, w = k vz.
+struct Projection
+{
+    float sx, sy, cx, cy, a, b, k;
+};
+// From a view-projection matrix (rows, as clip.i = dot(row i, position)). False when it isn't a perspective
+// camera with an orthonormal view.
+bool ProjectionFromViewProjection(const float rows[4][4], Projection& out);
+// The matrix (rows) that takes the game's final clip position to this eye's. worldScale: game units a metre.
+void EyeMatrix(const Eye& eye, const Projection& p, float worldScale, float out[4][4]);
+// The HUD's box: flat clip positions (x, y in -1..1, w = 1) to a plane fixed in front of the seat.
+void HudMatrix(const Eye& eye, float out[4][4]);
+
+// Frame loop, on the renderer's thread. AcquireEyeTargets gets this frame's swapchain images, in
+// RENDER_TARGET state; the renderer copies the eyes into them in the frame's last command list. Submit, after
+// that list has gone to the queue, hands them over, then waits for the next frame's slot and locates its views.
+struct EyeTargets
+{
+    ID3D12Resource* image[2] = { nullptr, nullptr };
+};
+bool AcquireEyeTargets(EyeTargets& out);
+void Submit();
+// Recentre the seat on the head at the next located frame.
+void Recentre();
+// Frames submitted, and the runtime's display period (0 until known), for the log.
+uint64_t SubmittedFrames();
+double DisplayPeriodSeconds();
+} // namespace vr

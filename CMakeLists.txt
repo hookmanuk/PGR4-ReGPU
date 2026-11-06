@@ -79,3 +79,5 @@ target_include_directories(pgr4 PRIVATE "${PGR4_FFMPEG}/include")
 target_link_libraries(pgr4 PRIVATE "${PGR4_FFMPEG}/lib/avformat.lib" "${PGR4_FFMPEG}/lib/avcodec.lib" "${PGR4_FFMPEG}/lib/avutil.lib" "${PGR4_FFMPEG}/lib/swresample.lib")
 file(GLOB PGR4_FFMPEG_DLLS "${PGR4_FFMPEG}/bin/avformat-*.dll" "${PGR4_FFMPEG}/bin/avcodec-*.dll" "${PGR4_FFMPEG}/bin/avutil-*.dll" "${PGR4_FFMPEG}/bin/swresample-*.dll")
 add_custom_command(TARGET pgr4 POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PGR4_FFMPEG_DLLS} $<TARGET_FILE_DIR:pgr4>)
+# The OpenXR loader beside pgr4.exe (ReGPU loads it at run time for VR).
+add_custom_command(TARGET pgr4 POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/thirdparty/ReGPU/thirdparty/openxr/bin/openxr_loader.dll" $<TARGET_FILE_DIR:pgr4>)

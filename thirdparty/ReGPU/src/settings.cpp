@@ -6,6 +6,7 @@
 #include "debug.h"
 #include "memory.h"
 #include "gpu/renderer.h"
+#include "vr/vr.h"
 
 void PresenterInit();
 bool PresenterHasFocus();
@@ -30,6 +31,7 @@ void Start()
 {
     g_base = GetHost().base;
     DebugServerStart(); // REGPU_DEBUG=1: tools/regpuctl.py drives the running game
+    vr::Preinit(); // REGPU_VR=1: the eye size becomes the output size
     PresenterInit();
     GpuInit();
 }
@@ -38,6 +40,8 @@ void Config::RenderSize(uint32_t& w, uint32_t& h) const
 {
     w = width;
     h = height;
+    if (vr::Enabled())
+        return; // the eye's own shape
     // The forced aspect, or the resolution's own; never narrower than 16:9 (narrower views
     // are not supported yet: such resolutions get 16:9 with bars).
     uint64_t aw = aspectW, ah = aspectH;

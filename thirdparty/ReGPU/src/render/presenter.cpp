@@ -16,6 +16,7 @@
 #include "log.h"
 #include "render/presenter.h"
 #include "settings.h"
+#include "vr/vr.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -132,10 +133,19 @@ void EnsureDevice()
             Log("presenter: device-removed breadcrumbs and page-fault reporting on (REGPU_DRED)");
         }
     }
-    Check(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_device)), "D3D12CreateDevice");
+    ComPtr<IDXGIAdapter1> vrAdapter;
+    if (LUID luid{}; vr::AdapterLuid(&luid))
+    {
+        // The runtime names the adapter the headset is on.
+        ComPtr<IDXGIFactory4> factory;
+        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))))
+            factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&vrAdapter));
+    }
+    Check(D3D12CreateDevice(vrAdapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_device)), "D3D12CreateDevice");
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     Check(g_device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_queue)), "CreateCommandQueue");
+    vr::Start(g_device.Get(), g_queue.Get());
 }
 
 // A windowed game's client area at exactly `width` x `height` pixels (the output resolution), as a
@@ -226,7 +236,8 @@ void CreateWindowAndDevice()
         g_p.window = CreateWindowW(L"regpu", GetSettings().windowTitle.c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
             CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, wc.hInstance, nullptr);
         SetWindowPos(g_p.window, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER); // (sized from the work area's corner)
-        SizeWindow(g_p.window, outW, outH);
+        // (VR: the window is only a mirror of the left eye.)
+        SizeWindow(g_p.window, vr::Enabled() ? 800 : outW, vr::Enabled() ? 800 * outH / outW : outH);
         ShowWindow(g_p.window, SW_SHOW);
     }
     // Both modes present into a child window, so regpu::SetFullscreen can switch while the game runs

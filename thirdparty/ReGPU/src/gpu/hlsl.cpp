@@ -3,6 +3,7 @@
 #include <cmath>
 #include "gpu/hlsl.h"
 #include "live_switch.h"
+#include "vr/vr.h"
 
 #include <cstdio>
 
@@ -1054,6 +1055,57 @@ struct Emitter
 };
 }
 
+// VR (vr/vr.h): the same shaders, drawn twice per draw. The instance is the eye: the vertex shader picks the
+// surface's layer and moves its final clip position by the eye's matrix, the pixel shader reads the eye's copy
+// of images resolved in stereo (tbias.y: the left image's descriptor in the low 16 bits, the right's above).
+void Replace(std::string& h, const char* from, const std::string& to, bool all = false)
+{
+    const std::string f = from;
+    for (size_t at = 0; (at = h.find(f, at)) != std::string::npos; at += to.size())
+    {
+        h.replace(at, f.size(), to);
+        if (!all)
+            return;
+    }
+}
+void VrPatch(std::string& h)
+{
+    h.erase(std::remove(h.begin(), h.end(), '\r'), h.end());
+    Replace(h, "    float4 vwide;\n};",
+        "    float4 vwide;\n    float4 vjitterUnused;\n"
+        "    float4 veye[8];  // the eyes' matrices (rows), for perspective geometry\n"
+        "    float4 vhud[8];  // the HUD box's, for flat geometry\n"
+        "    float4 vclip;    // the HUD draw's scissor in its own clip space: left, right, bottom, top\n};");
+    Replace(h, "    float2 pcoord : TEXCOORD16; // point sprite coordinate\n};",
+        "    float2 pcoord : TEXCOORD16; // point sprite coordinate\n"
+        "    nointerpolation uint vrEye : TEXCOORD17;\n"
+        "    uint vrLayer : SV_RenderTargetArrayIndex;\n"
+        "    float4 vrClip : SV_ClipDistance0;\n};\n"
+        "static uint gVrEye = 0;\n"
+        "uint VrTexture(uint slot)\n{\n"
+        "    const uint i = asuint(tbias[slot].y);\n"
+        "    return gVrEye != 0u ? i >> 16 : i & 0xFFFFu;\n}");
+    Replace(h, "    uint index = asuint(tbias[slot].y);\n", "    uint index = NonUniformResourceIndex(VrTexture(slot));\n");
+    Replace(h, "gtex[asuint(tbias[slot].y)]", "gtex[NonUniformResourceIndex(VrTexture(slot))]", true);
+    Replace(h, "VSOut main(uint id : SV_VertexID)\n{\n", "VSOut main(uint id : SV_VertexID, uint inst : SV_InstanceID)\n{\n");
+    Replace(h, "    r.pos = float4(ndc * w, zc, w);\n    return r;\n}\n",
+        "    r.pos = float4(ndc * w, zc, w);\n"
+        "    r.vrEye = inst;\n    r.vrLayer = inst;\n    r.vrClip = 1;\n"
+        "    if ((vinfo.y & 256u) != 0u)\n    {\n"
+        "        const uint m = inst * 4u;\n"
+        "        const float4 q = r.pos;\n"
+        "        if (!flat)\n"
+        "            r.pos = float4(dot(veye[m], q), dot(veye[m + 1u], q), dot(veye[m + 2u], q), dot(veye[m + 3u], q));\n"
+        "        else if ((vinfo.y & 512u) != 0u && !(abs(ndc.x) >= 0.999 && abs(ndc.y) >= 0.999))\n        {\n"
+        "            r.vrClip = float4(ndc.x - vclip.x, vclip.y - ndc.x, ndc.y - vclip.z, vclip.w - ndc.y);\n"
+        "            r.pos = float4(dot(vhud[m], q), dot(vhud[m + 1u], q), dot(vhud[m + 2u], q), dot(vhud[m + 3u], q));\n"
+        "        }\n"
+        "    }\n"
+        "    return r;\n}\n");
+    Replace(h, "float4 main(VSOut input) : SV_Target0\n{\n", "float4 main(VSOut input) : SV_Target0\n{\n    gVrEye = input.vrEye;\n");
+    Replace(h, "PSOut main(VSOut input)\n{\n", "PSOut main(VSOut input)\n{\n    gVrEye = input.vrEye;\n");
+}
+
 const char* HlslPreamble()
 {
     return kPreamble;
@@ -1422,6 +1474,8 @@ TranslatedShader TranslateShader(const Shader& shader)
                 h.replace(r, ret.size(), "    float4 oC[1] = { oC0 };\n    return oC[0];\n}\n");
         }
     }
+    if (vr::Enabled())
+        VrPatch(h);
     result.hlsl = h;
     result.ok = true;
     return result;
