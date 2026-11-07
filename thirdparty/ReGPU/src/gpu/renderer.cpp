@@ -322,6 +322,13 @@ uint32_t g_msaa = 1;
 constexpr uint32_t RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002;
 // Buffers that change (UI quads, particles) are all under 3 KB (REGPU_TRACE_MIDSIZE); REGPU_DIRECT_FETCH_KB
 // overrides. (16 KB while fences were written at record time; since they wait for the host GPU, 4 KB.)
+// VR: vertex data in video memory (see VideoNeeds). REGPU_NO_VIDEO_VERTICES=1: read across PCIe from guest memory, as before.
+ComPtr<ID3D12Resource> g_videoShadow;
+constexpr uint32_t kVideoPageBits = 12, kVideoBlock = 256;
+extern std::vector<std::vector<struct VideoKey*>> g_videoPages;
+extern uint8_t* g_videoMirror;
+void VideoNeeds(uint32_t offset, uint32_t bytes, bool always);
+void VideoChanged(uint32_t offset, uint32_t bytes);
 constexpr uint32_t kDirectFetchBytes = 4 * 1024;
 constexpr uint32_t kEarlyFenceDirectFetchBytes = 16 * 1024; // with RendererEarlyFences
 
@@ -2742,7 +2749,31 @@ void BeginFrameIfNeeded()
         if (g_r.physical)
         {
             raw.Buffer.NumElements = UINT(g_r.physical->GetDesc().Width / 4);
-            g_r.device->CreateShaderResourceView(g_r.physical.Get(), &raw, Cpu(g_r.srvHeap.Get(), f.descriptorBase + 1, g_r.srvStride));
+            static bool videoTried = false;
+            if ((vr::Enabled() || getenv("REGPU_VIDEO_VERTICES")) && !getenv("REGPU_NO_VIDEO_VERTICES") && !videoTried)
+            {
+                videoTried = true;
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC rd{};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rd.Width = g_r.physical->GetDesc().Width;
+                rd.Height = 1;
+                rd.DepthOrArraySize = 1;
+                rd.MipLevels = 1;
+                rd.SampleDesc.Count = 1;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                const HRESULT hr = g_r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_videoShadow));
+                // (Without the video memory for it: read across PCIe, as before.)
+                Log("renderer: vertex data in video memory, %llu MB: %s (%08lX)", (unsigned long long)(rd.Width >> 20), SUCCEEDED(hr) ? "yes" : "no", (unsigned long)hr);
+                if (SUCCEEDED(hr))
+                    g_videoMirror = static_cast<uint8_t*>(VirtualAlloc(nullptr, SIZE_T(rd.Width), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                if (FAILED(hr) || !g_videoMirror)
+                    g_videoShadow.Reset();
+                else
+                    g_videoPages.resize(size_t(rd.Width >> kVideoPageBits) + 1);
+            }
+            g_r.device->CreateShaderResourceView(g_videoShadow ? g_videoShadow.Get() : g_r.physical.Get(), &raw, Cpu(g_r.srvHeap.Get(), f.descriptorBase + 1, g_r.srvStride));
         }
         else
             g_r.device->CreateShaderResourceView(f.ring.Get(), &raw, Cpu(g_r.srvHeap.Get(), f.descriptorBase + 1, g_r.srvStride));
@@ -2844,8 +2875,13 @@ bool DynamicBuffer(uint32_t address, uint32_t bytes)
         // checked every 16th frame, so the next burst was read while the title wrote it (rare exploded
         // vertices on the marks). REGPU_DYNAMIC_EXPIRE=1: back to in place after 120 quiet frames, as before.
         static LiveSwitch expire("REGPU_DYNAMIC_EXPIRE");
+        // (With the copy in video memory a burst can't be read half written: a settled buffer can go back to it.)
         if (s.frame != ~0ull && hash != s.hash)
-            s.dynamicUntil = expire ? g_r.frame + 120 : ~0ull;
+        {
+            s.dynamicUntil = expire || g_videoShadow ? g_r.frame + 120 : ~0ull;
+            if (g_videoShadow)
+                VideoChanged(address & 0x1FFFFFFF, bytes);
+        }
         // A buffer seen for the first time is copied until it has stayed the same for 16 frames: with
         // early fences the title may rewrite it before the host GPU reads it, and ring-style buffers (FH1's
         // minimap blocks, skid marks, particles) keep appearing at new addresses and sizes, so read in place
@@ -8342,10 +8378,127 @@ std::mutex g_pendingMutex;
 std::vector<ID3D12CommandList*> g_pendingLists;
 
 // Submits the queued lists, then these.
+// Vertex buffers that stopped changing are read from a copy in video memory, at the same offsets as guest memory
+// (gphys), not across PCIe from guest memory. On PGR4's race grid that was ~200 MB a frame, 22 GB/s, and the
+// largest cost of the frame in VR, where both eyes read every vertex: 76 FPS at 5120 an eye, 99 with the copy.
+// Flat it gains less (132 FPS on the grid, 200 driving, against 128 and 185): opt-in there, REGPU_VIDEO_VERTICES=1.
+//
+// What the copy holds is known exactly: g_videoMirror has the same bytes on the CPU. A buffer in use is compared with
+// it and only what differs is copied, ahead of the lists that use it. Copying over bytes another buffer also covers
+// sends that one back to be compared at its next use. A hash per buffer can't do this: PGR4 streams car models
+// into a pool, so a model loaded back in hashes as it did before while the copy holds the car loaded since (exploded
+// geometry). A buffer seen changing (DynamicBuffer, checked every 16th frame) goes to the ring until it settles.
+// Index buffers the shader reads itself are compared at each use.
+struct VideoKey
+{
+    uint32_t offset = 0, bytes = 0;
+    std::atomic<uint8_t> valid{ 0 };
+};
+struct VideoRequest
+{
+    uint32_t offset, bytes;
+};
+std::mutex g_videoMutex;
+std::unordered_map<uint64_t, VideoKey> g_videoKeys;
+std::vector<std::vector<VideoKey*>> g_videoPages;
+std::vector<VideoRequest> g_videoPending;
+uint8_t* g_videoMirror = nullptr;
+std::atomic<uint64_t> g_videoCopiedBytes{ 0 };
+void VideoNeeds(uint32_t offset, uint32_t bytes, bool always)
+{
+    if (!bytes || !g_videoShadow || uint64_t(offset) + bytes > g_videoShadow->GetDesc().Width)
+        return;
+    if (always)
+    {
+        std::lock_guard lock(g_videoMutex);
+        g_videoPending.push_back({ offset, bytes });
+        return;
+    }
+    const uint64_t key = uint64_t(offset) << 32 | bytes;
+    // Each recording thread keeps the entries it has seen (a lock per vertex fetch per draw otherwise).
+    thread_local std::unordered_map<uint64_t, VideoKey*> known;
+    VideoKey*& entry = known[key];
+    if (entry && entry->valid.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard lock(g_videoMutex);
+    if (!entry)
+    {
+        auto [it, added] = g_videoKeys.try_emplace(key);
+        entry = &it->second;
+        if (added)
+        {
+            entry->offset = offset;
+            entry->bytes = bytes;
+            for (uint32_t page = offset >> kVideoPageBits; page <= (offset + bytes - 1) >> kVideoPageBits; page++)
+                g_videoPages[page].push_back(entry);
+        }
+    }
+    if (!entry->valid.exchange(1))
+        g_videoPending.push_back({ offset, bytes });
+}
+void VideoChanged(uint32_t offset, uint32_t bytes)
+{
+    std::lock_guard lock(g_videoMutex);
+    if (auto it = g_videoKeys.find(uint64_t(offset) << 32 | bytes); it != g_videoKeys.end())
+        it->second.valid = 0;
+}
+ID3D12GraphicsCommandList* AcquireList();
+void FlushVideoCopies()
+{
+    std::vector<VideoRequest> copies;
+    {
+        std::lock_guard lock(g_videoMutex);
+        if (g_videoPending.empty())
+            return;
+        std::vector<VideoRequest> requests;
+        requests.swap(g_videoPending);
+        for (const VideoRequest& r : requests)
+        {
+            const uint8_t* guest = GuestPtr<uint8_t>(GpuPhysToGuest(r.offset));
+            // (A range running past what's committed can't be compared: copied as the GPU would read it.)
+            if (!GuestReadable(guest, r.bytes))
+            {
+                copies.push_back(r);
+                continue;
+            }
+            const uint32_t end = r.offset + r.bytes;
+            for (uint32_t at = r.offset; at < end;)
+            {
+                const uint32_t next = std::min(end, (at + kVideoBlock) & ~(kVideoBlock - 1));
+                if (memcmp(guest + (at - r.offset), g_videoMirror + at, next - at) != 0)
+                {
+                    memcpy(g_videoMirror + at, guest + (at - r.offset), next - at);
+                    if (!copies.empty() && copies.back().offset + copies.back().bytes == at)
+                        copies.back().bytes += next - at;
+                    else
+                        copies.push_back({ at, next - at });
+                    for (VideoKey* k : g_videoPages[at >> kVideoPageBits])
+                        if (k->offset < next && at < k->offset + k->bytes && !(k->offset == r.offset && k->bytes == r.bytes))
+                            k->valid = 0;
+                }
+                at = next;
+            }
+        }
+    }
+    if (copies.empty())
+        return;
+    ID3D12GraphicsCommandList* list = AcquireList();
+    for (const VideoRequest& c : copies)
+    {
+        list->CopyBufferRegion(g_videoShadow.Get(), c.offset, g_r.physical.Get(), c.offset, c.bytes);
+        g_videoCopiedBytes += c.bytes;
+    }
+    list->Close();
+    ID3D12CommandList* lists[] = { list };
+    g_r.queue->ExecuteCommandLists(1, lists);
+}
+
 void SubmitLists(UINT n, ID3D12CommandList* const* lists)
 {
     std::lock_guard lock(g_pendingMutex);
     g_pendingLists.insert(g_pendingLists.end(), lists, lists + n);
+    if (!g_pendingLists.empty() && g_videoShadow)
+        FlushVideoCopies();
     if (!g_pendingLists.empty())
         g_r.queue->ExecuteCommandLists(UINT(g_pendingLists.size()), g_pendingLists.data());
     g_pendingLists.clear();
@@ -10232,6 +10385,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         if (g_r.physical && !noDirect && bytes >= directBytes && !DynamicBuffer(address, bytes))
         {
             NoteInPlace(address & 0x1FFFFFFF, bytes, false, C().vsHash);
+            if (g_videoShadow)
+                VideoNeeds(address & 0x1FFFFFFF, bytes, false);
             vc->vf[k][0] = address & 0x1FFFFFFF;
             vc->vf[k][1] = d1 & 3;
             vc->vf[k][2] = 1;
@@ -10412,6 +10567,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         vc->vte[1] = 1u | (prim == 6 ? 2u : 0u) | (prim == 13 ? 64u : 0u) | (is32 ? 4u : 0u) | (indexSource == 2 ? 8u : 0u) | ((dmaSize >> 30) << 4);
         vc->vte[2] = dmaBase & 0x1FFFFFFF & ~(is32 ? 3u : 1u);
         vc->vte[3] = gpureg::Get(VGT_INDX_OFFSET);
+        if (g_videoShadow && indexSource != 2)
+            VideoNeeds(vc->vte[2], indexCount * (is32 ? 4u : 2u) + 4, true);
     }
     // The window scissor marks a tall pass (PassHeight); this draw may be its first, so check before the
     // target size is taken (else the vertices are placed for 720 rows in a taller viewport: a one-off 1024-row
