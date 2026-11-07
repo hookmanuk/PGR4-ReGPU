@@ -583,6 +583,24 @@ void Submit()
             const double ms = MsSince(t0);
             g_loop.end += ms;
             g_loop.worstEnd = std::max(g_loop.worstEnd, ms);
+            // REGPU_VR_TRACE: every frame's length/time in xrEndFrame in ms, 300 frames a line: where the spikes fall.
+            static const bool trace = getenv("REGPU_VR_TRACE") != nullptr;
+            if (trace)
+            {
+                static auto last = LoopTimes::Clock::now();
+                static std::string line;
+                static int n = 0;
+                char buf[32];
+                snprintf(buf, sizeof(buf), " %.0f/%.0f", MsSince(last), ms);
+                last = LoopTimes::Clock::now();
+                line += buf;
+                if (++n == 300)
+                {
+                    Log("vr trace:%s", line.c_str());
+                    line.clear();
+                    n = 0;
+                }
+            }
         }
         g_frameBegun = false;
         g_submitted.fetch_add(1, std::memory_order_relaxed);

@@ -3865,6 +3865,7 @@ std::unordered_set<uint64_t> g_psEditEver; // every alias made (kept out of the 
 std::atomic<int> g_drawStats{ 0 }; // 1 armed for the next frame, 2 counting, 0 off
 std::mutex g_drawStatsMutex;
 std::map<std::pair<uint64_t, uint64_t>, uint32_t> g_drawStatsCounts;
+std::map<std::pair<uint64_t, uint64_t>, uint64_t> g_drawStatsVertices;
 bool IsPsEditAlias(uint64_t hash)
 {
     std::lock_guard lock(g_psEditMutex);
@@ -10817,7 +10818,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // A scissor narrower than the screen in a wide pass clips 2D content (a minimap),
     // which the vertex shader keeps in the centred 16:9 area: map it the same way. Not for
     // screen layers (post-processing done in halves would leave a seam).
-    if (WidePass() && ScaleWide() != ScaleY() && !g_drawSamplesResolve && (scissor.left > 0 || scissor.right < LONG(kWidth)))
+    // (A VR HUD draw is clipped by its clip distances above: the scissor stays the whole eye.)
+    if (WidePass() && !vrHud && ScaleWide() != ScaleY() && !g_drawSamplesResolve && (scissor.left > 0 || scissor.right < LONG(kWidth)))
     {
         const double centre = kWidth * ScaleWide() / 2.0, s = ScaleY();
         hostScissor.left = LONG(std::lround(centre + (scissor.left - double(kWidth) / 2) * s));
@@ -11167,6 +11169,11 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             static LiveSwitch oneEye("REGPU_VR_ONE_EYE");
             const UINT instances = vrStereoDraw && !oneEye ? 2 : 1;
             g_verticesDrawn.fetch_add(uint64_t(indexedCount ? indexedCount : directIndex ? directVertices : UINT(list.size())) * instances, std::memory_order_relaxed);
+            if (g_drawStats.load(std::memory_order_relaxed) == 2)
+            {
+                std::lock_guard lock(g_drawStatsMutex);
+                g_drawStatsVertices[{ C().vsHash, C().psHash }] += uint64_t(indexedCount ? indexedCount : directIndex ? directVertices : UINT(list.size())) * instances;
+            }
             if (indexedCount)
                 C().list->DrawIndexedInstanced(indexedCount, instances, 0, 0, 0);
             else
@@ -12342,17 +12349,18 @@ std::string RendererDrawStats()
     {
         std::lock_guard lock(g_drawStatsMutex);
         g_drawStatsCounts.clear();
+        g_drawStatsVertices.clear();
     }
     g_drawStats = 1;
     for (int i = 0; i < 400 && g_drawStats.load() != 0; i++)
         Sleep(5);
     std::lock_guard lock(g_drawStatsMutex);
     std::string out;
-    char buf[96];
+    char buf[128];
     for (const auto& [k, n] : g_drawStatsCounts)
     {
-        snprintf(buf, sizeof(buf), "%s{\"vs\":\"%016llx\",\"ps\":\"%016llx\",\"draws\":%u}", out.empty() ? "" : ",", (unsigned long long)k.first,
-            (unsigned long long)k.second, n);
+        snprintf(buf, sizeof(buf), "%s{\"vs\":\"%016llx\",\"ps\":\"%016llx\",\"draws\":%u,\"verts\":%llu}", out.empty() ? "" : ",", (unsigned long long)k.first,
+            (unsigned long long)k.second, n, (unsigned long long)g_drawStatsVertices[k]);
         out += buf;
     }
     return out;

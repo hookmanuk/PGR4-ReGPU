@@ -87,7 +87,7 @@ void GpuStart()
     if (!getenv("REGPU_VR_SCREEN_VS"))
         _putenv_s("REGPU_VR_SCREEN_VS", "e0b5be1feb70ac93");
     if (!getenv("REGPU_VR_HUD_VS"))
-        _putenv_s("REGPU_VR_HUD_VS", "380113a5f8092891,a6311cf11f1d88eb,da7f034395da2cd9"); // the HUD's and menus' 2D shaders
+        _putenv_s("REGPU_VR_HUD_VS", "380113a5f8092891,a6311cf11f1d88eb,da7f034395da2cd9,d4f0a3c4018247c9,d0cb4228ca25ff92"); // the HUD's and menus' 2D shaders, the panels' 3D medals
     if (s.vr && !getenv("REGPU_VR"))
         _putenv_s("REGPU_VR", "1");
     if (!s.vrEye.empty() && !getenv("REGPU_VR_EYE"))

@@ -27,6 +27,9 @@
 namespace
 {
 constexpr uint32_t kCameraShakeEnable = 0x82C94460, kPassingShakeEnable = 0x82AB4638;
+constexpr uint32_t kMainCamera = 0x82C91D00;
+// The world's cameras are static (82AB61A0, 82ADF240): shaped to the eyes. The menus' 3D medals use one on the heap (0x4...): flat in their panels, so it keeps its own view.
+bool ShapedCamera(uint32_t camera) { return camera >= 0x82000000u; }
 void SetBoolSetting(uint32_t setting, bool on) { *GuestPtr<uint8_t>(setting + 32) = on ? 1 : 0; }
 // Applied each time a camera is built: the game's scripts may set them too.
 void ApplyScreenShake()
@@ -47,7 +50,24 @@ void ApplyScreenShake()
 // depth of some other place in the eye's image and vanished.
 uint32_t VrRewriteShader(uint64_t hash, std::string& hlsl, bool pixel)
 {
-    if (!regpu::VrActive() || pixel || hash != 0xb42215dae1817893ull)
+    if (!regpu::VrActive() || pixel)
+        return 0;
+    // The menu panels' glass: it samples the frame (with the panel's contents already drawn on it) at the flat screen position it hands on in o[2].
+    // In VR the frame image is the whole eye and the panel sits in the HUD box: the same point of the eye's image instead (else a small copy of the view).
+    if (hash == 0xc8c72c62732db4c1ull)
+    {
+        const std::string ret = "    return r;\n}\n";
+        const size_t at = hlsl.rfind(ret);
+        if (at == std::string::npos)
+        {
+            Log("vr: panel glass shader: its end wasn't found");
+            return 0;
+        }
+        hlsl.insert(at, "    r.o[2].xy = float2(r.pos.x / r.pos.w * 0.5 + 0.5, 0.5 - r.pos.y / r.pos.w * 0.5);\n");
+        Log("vr: panel glass shader: samples the frame at the eye's position");
+        return 0;
+    }
+    if (hash != 0xb42215dae1817893ull)
         return 0;
     const std::string from = "v = Mul9((r4.xyyy), (r2.wwww)); r4.xy = v.xy;";
     const size_t at = hlsl.find(from);
@@ -73,7 +93,6 @@ PPC_FUNC(sub_827D4DB8)
 {
     const uint32_t out = ctx.r3.u32, camera = ctx.r4.u32;
     __imp__sub_827D4DB8(ctx, base);
-    constexpr uint32_t kMainCamera = 0x82C91D00;
     if (camera != kMainCamera || !regpu::VrActive())
         return;
     static const bool off = getenv("PGR4_VR_NO_TURN") != nullptr;
@@ -115,7 +134,14 @@ PPC_FUNC(sub_822C0638)
     if (!regpu::VrActive())
         return;
     float across, down;
-    if (regpu::VrEyeReach(across, down) && ctx.f1.f64 > 0.2 && ctx.f1.f64 < 2.2)
+    {
+        static std::set<uint32_t> seen;
+        static std::mutex seenLock;
+        std::lock_guard lock(seenLock);
+        if (seen.size() < 32 && seen.insert(camera).second)
+            Log("vr: camera %08X, vertical field of view %.3f", camera, ctx.f1.f64);
+    }
+    if (ShapedCamera(camera) && regpu::VrEyeReach(across, down) && ctx.f1.f64 > 0.2 && ctx.f1.f64 < 2.2)
         ctx.f1.f64 = 2.0 * std::atan(double(down) * double(settings.vrFov));
 }
 
@@ -127,7 +153,7 @@ PPC_FUNC(sub_822C2410)
     float across, down;
     const uint32_t camera = ctx.r3.u32;
     const int32_t w = int32_t(LoadBE32(camera + 8)), h = int32_t(LoadBE32(camera + 12));
-    if (!regpu::VrEyeReach(across, down) || w <= 0 || h <= 0)
+    if (!ShapedCamera(camera) || !regpu::VrEyeReach(across, down) || w <= 0 || h <= 0)
     {
         __imp__sub_822C2410(ctx, base);
         return;
