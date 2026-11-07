@@ -375,6 +375,8 @@ struct CompiledShader
     TranslatedShader info;
     const CompiledShader* hlslSource = nullptr; // canonical variants: the shader whose code (and HLSL) this reuses
     mutable const CompiledShader* motion = nullptr; // its motion-vector variant, once looked up
+    mutable const CompiledShader* early = nullptr; // its early-depth variant (EarlyDepthShader), once looked up
+    mutable bool earlyLooked = false;
     uint32_t tag = 0; // the game's mark for this shader (Host::rewriteShader), passed to Host::onDraw
     bool IsReady() const { return state.load(std::memory_order_acquire) == Ready; }
 };
@@ -4375,6 +4377,98 @@ const CompiledShader* MotionShaderLookup(const CompiledShader& base)
     return &cs;
 }
 
+// Early depth: every translated pixel shader carries the alpha test as a discard, even where the draw has
+// the test off, and a shader that may discard cannot write depth before it runs: hidden pixels are shaded
+// until something nearer is drawn, and in VR at 5K per eye that is the largest cost left (forced on for
+// every shader: 74-80 -> 86-88 FPS at 5120, but with alpha-tested holes filled in). So a variant with the
+// alpha test taken out and [earlydepthstencil] on, used only by draws with the test off (EarlyDepthFor).
+// Empty for a shader that can still discard (a kill instruction) or writes its own depth.
+std::string EarlyDepthVariant(const std::string& hlsl)
+{
+    std::string h = hlsl;
+    const std::string head = "float4 main(VSOut input) : SV_Target0\n{";
+    const size_t at = h.find(head);
+    if (at == std::string::npos)
+        return {};
+    h.insert(at, "[earlydepthstencil]\n");
+    const std::string test = "    switch (pinfo.x)\n    {\n";
+    const size_t start = h.find(test);
+    const size_t end = start == std::string::npos ? start : h.find("\n    }\n", start);
+    if (end == std::string::npos)
+        return {};
+    h.erase(start, end + 7 - start);
+    const size_t dither = h.find("    if (pinfo.z & 64u) {");
+    const size_t ditherEnd = dither == std::string::npos ? dither : h.find('\n', dither);
+    if (ditherEnd == std::string::npos)
+        return {};
+    h.erase(dither, ditherEnd + 1 - dither);
+    return h.find("discard") == std::string::npos ? h : std::string{};
+}
+
+std::unordered_map<uint64_t, std::unique_ptr<CompiledShader>> g_earlyShaders;
+
+// The early-depth variant of a pixel shader, once compiled (the plain shader draws until then).
+const CompiledShader* EarlyDepthShader(const CompiledShader& base)
+{
+    if (base.earlyLooked)
+        return base.early && base.early->IsReady() ? base.early : nullptr;
+    if (!base.IsReady())
+        return nullptr;
+    base.earlyLooked = true;
+    const CompiledShader& source = base.hlslSource ? *base.hlslSource : base;
+    auto [it, inserted] = g_earlyShaders.try_emplace(source.cacheKey);
+    if (inserted)
+    {
+        std::string hlsl = EarlyDepthVariant(source.info.hlsl);
+        if (hlsl.empty())
+            return nullptr; // (the entry stays empty: this shader has no variant)
+        it->second = std::make_unique<CompiledShader>();
+        CompiledShader& cs = *it->second;
+        cs.hash = source.hash;
+        cs.pixel = true;
+        cs.info = source.info;
+        cs.info.hlsl = std::move(hlsl);
+        cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), 3);
+        if (auto b = g_bytecode.find(cs.cacheKey); b != g_bytecode.end())
+        {
+            cs.code = b->second;
+            cs.state = CompiledShader::Ready;
+        }
+        else if (LoadCachedBytecode(cs))
+        {
+            cs.state = CompiledShader::Ready;
+            g_bytecode.emplace(cs.cacheKey, cs.code);
+        }
+        else
+            g_compiler.Push(&cs, false);
+    }
+    base.early = it->second.get();
+    return base.early && base.early->IsReady() ? base.early : nullptr;
+}
+
+// The variant this draw can use: it writes depth, with neither the alpha test nor alpha to mask on.
+// VR only for now (REGPU_EARLY_DEPTH=1: flat too). REGPU_NO_EARLY_DEPTH=1: off.
+const CompiledShader* EarlyDepthFor(const CompiledShader& ps)
+{
+    static LiveSwitch off("REGPU_NO_EARLY_DEPTH");
+    static const bool flat = getenv("REGPU_EARLY_DEPTH") != nullptr;
+    if (off || !(flat || vr::Enabled()))
+        return nullptr;
+    const uint32_t depthControl = gpureg::Get(RB_DEPTHCONTROL);
+    if ((depthControl & 6) != 6)
+        return nullptr;
+    static uint64_t writing = 0, used = 0;
+    const bool show = ++writing % 500000 == 0;
+    if (show)
+        Log("early depth: %llu of %llu depth-writing draws", (unsigned long long)used, (unsigned long long)writing);
+    const uint32_t colorControl = gpureg::Get(RB_COLORCONTROL);
+    if ((colorControl & 16) || ((colorControl & 8) && (colorControl & 7) != 7))
+        return nullptr;
+    const CompiledShader* early = EarlyDepthShader(ps);
+    used += early != nullptr;
+    return early;
+}
+
 D3D12_BLEND Blend(uint32_t f)
 {
     switch (f)
@@ -4772,7 +4866,8 @@ std::shared_ptr<PipelineEntry> EnsurePipeline(const CompiledShader& vs, const Co
     {
         g_manifest.RecordShader(false, key.vs, vs.ucodeBE);
         g_manifest.RecordShader(true, key.ps, ps.ucodeBE);
-        g_manifest.RecordPipeline(key);
+        if (!(key.flags & 0x400)) // (early depth: its shader is not the one the key names; built when first drawn)
+            g_manifest.RecordPipeline(key);
     }
     static PipelinePool pool;
     char label[64];
@@ -4920,7 +5015,7 @@ bool SkippableDraw(bool depthOnly, uint32_t blend)
 }
 
 ID3D12PipelineState* GetPipeline(const CompiledShader& vs, const CompiledShader& ps, bool depthOnly, bool cullable, bool motion = false, bool stripCut = false,
-    bool coverage = false)
+    bool coverage = false, bool early = false)
 {
     PipelineKey key = MakePipelineKey(C().vsHash, C().psHash, depthOnly, cullable);
     if (coverage)
@@ -4934,6 +5029,8 @@ ID3D12PipelineState* GetPipeline(const CompiledShader& vs, const CompiledShader&
         key.flags |= 4;
     if (stripCut)
         key.flags |= 0x100; // strips restart at index 0xFFFF (DrawImpl)
+    if (early)
+        key.flags |= 0x400; // the early-depth pixel shader
     thread_local std::unordered_map<PipelineKey, ID3D12PipelineState*, PipelineKeyHash> ready; // (cleared when the pipelines are replaced: g_pipelineGen)
     // Runs of draws share a pipeline: the last one's answer first, before the map.
     thread_local PipelineKey lastKey{};
@@ -4968,6 +5065,8 @@ ID3D12PipelineState* GetPipeline(const CompiledShader& vs, const CompiledShader&
         }
         entry = EnsurePipeline(vs, ps, key);
     }
+    if (early)
+        return nullptr; // builds in the background; the plain pipeline draws until then
     if (SkippableDraw(depthOnly, key.blend) && entry->state.load(std::memory_order_acquire) == 0)
     {
         g_skippedPipeline++;
@@ -10260,7 +10359,10 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (!pso)
     {
         motion = false;
-        pso = GetPipeline(vs, ps, edramMode == 5, cullable, false, stripCut && directIndex);
+        if (const CompiledShader* early = EarlyDepthFor(ps))
+            pso = GetPipeline(vs, *early, edramMode == 5, cullable, false, stripCut && directIndex, false, true);
+        if (!pso)
+            pso = GetPipeline(vs, ps, edramMode == 5, cullable, false, stripCut && directIndex);
     }
     if (!pso)
     {
