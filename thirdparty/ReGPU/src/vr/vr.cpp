@@ -71,6 +71,7 @@ struct LoopTimes
     uint64_t frames = 0;
     Clock::time_point last = Clock::now();
 } g_loop;
+double g_lastWaitMs = 0;
 double MsSince(LoopTimes::Clock::time_point t)
 {
     return std::chrono::duration<double, std::milli>(LoopTimes::Clock::now() - t).count();
@@ -236,17 +237,20 @@ void NextFrame()
         const double ms = MsSince(t0);
         g_loop.wait += ms;
         g_loop.worstWait = std::max(g_loop.worstWait, ms);
+        g_lastWaitMs = ms;
     }
     g_displayTime = state.predictedDisplayTime;
     g_displayPeriod = state.predictedDisplayPeriod;
-    // The game's frame rate (and its physics step) follow the headset's.
+    // xrWaitFrame paces the game: the frame limiter sits above any headset's rate. Limiting to the headset's rate as well
+    // was a second clock beating against the runtime's: at 5120 an eye, SteamVR's null headset, 88 FPS against 99 without it.
+    // REGPU_VR_HZ: a limit of its own.
     if (static XrDuration applied = 0; g_displayPeriod && g_displayPeriod != applied)
     {
         applied = g_displayPeriod;
         const char* hz = getenv("REGPU_VR_HZ");
-        const uint32_t rate = hz ? uint32_t(atoi(hz)) : uint32_t(1e9 / double(g_displayPeriod) + 0.5);
+        const uint32_t rate = hz ? uint32_t(atoi(hz)) : 360u;
         regpu::SetFrameLimit(rate, false);
-        Log("vr: display period %.2f ms, game at %u Hz", double(g_displayPeriod) * 1e-6, rate);
+        Log("vr: display period %.2f ms, game limit %u Hz", double(g_displayPeriod) * 1e-6, rate);
     }
     g_shouldRender = state.shouldRender;
     XrFrameBeginInfo begin{ XR_TYPE_FRAME_BEGIN_INFO };
@@ -583,7 +587,7 @@ void Submit()
             const double ms = MsSince(t0);
             g_loop.end += ms;
             g_loop.worstEnd = std::max(g_loop.worstEnd, ms);
-            // REGPU_VR_TRACE: every frame's length/time in xrEndFrame in ms, 300 frames a line: where the spikes fall.
+            // REGPU_VR_TRACE: every frame's length/time in xrEndFrame/in xrWaitFrame in ms, 300 frames a line: where the spikes fall.
             static const bool trace = getenv("REGPU_VR_TRACE") != nullptr;
             if (trace)
             {
@@ -591,7 +595,7 @@ void Submit()
                 static std::string line;
                 static int n = 0;
                 char buf[32];
-                snprintf(buf, sizeof(buf), " %.0f/%.0f", MsSince(last), ms);
+                snprintf(buf, sizeof(buf), " %.0f/%.0f/%.0f", MsSince(last), ms, g_lastWaitMs);
                 last = LoopTimes::Clock::now();
                 line += buf;
                 if (++n == 300)
