@@ -856,6 +856,9 @@ ComPtr<ID3D12QueryHeap> g_timestamps;
 // REGPU_GPU_SHADERS=1 also marks every draw, labelled by its shaders (approximate: the GPU overlaps draws).
 const bool g_gpuShaders = getenv("REGPU_GPU_SHADERS") != nullptr;
 const bool g_gpuPasses = getenv("REGPU_GPU_PASSES") != nullptr || g_gpuShaders;
+// When lists reached the queue (REGPU_GPU_LONG's timeline: was the GPU busy, or waiting for the next list?).
+int64_t g_submitTimes[256];
+std::atomic<uint32_t> g_submitCount{ 0 };
 constexpr UINT kPassMarks = 4096;
 ComPtr<ID3D12QueryHeap> g_passQueries;
 ComPtr<ID3D12Resource> g_passReadback;
@@ -2691,13 +2694,34 @@ void BeginFrameIfNeeded()
                             parts.push_back({ double(ts[i + 1] - ts[i]) * toMs, i });
                     std::sort(parts.rbegin(), parts.rend());
                     std::string line;
-                    char buf[96];
+                    char buf[128];
+                    // On the frame's clock: ms from when its recording began.
+                    UINT64 gpuNow = 0, cpuNow = 0;
+                    LARGE_INTEGER qpf;
+                    QueryPerformanceFrequency(&qpf);
+                    g_r.queue->GetClockCalibration(&gpuNow, &cpuNow);
+                    const auto at = [&](uint64_t gpu) {
+                        return (double(cpuNow) - double(f.qpcStart)) * 1000.0 / double(qpf.QuadPart) - (double(gpuNow) - double(gpu)) * toMs;
+                    };
                     for (size_t i = 0; i < parts.size() && i < 5; i++)
                     {
-                        snprintf(buf, sizeof(buf), " | %.2f %s", parts[i].first, marks[parts[i].second].label);
+                        snprintf(buf, sizeof(buf), " | %.2f at %.1f %s", parts[i].first, at(ts[parts[i].second]), marks[parts[i].second].label);
                         line += buf;
                     }
-                    Log("gpu long: frame %llu span %.1f ms (mean %.1f)%s", (unsigned long long)g_r.frame, span, sumSpan / double(spans), line.c_str());
+                    // The lists that reached the queue while this frame was on the GPU, and the gaps.
+                    std::string lists;
+                    const uint32_t count = g_submitCount.load(std::memory_order_relaxed);
+                    for (uint32_t i = count > 256 ? count - 256 : 0; i < count; i++)
+                    {
+                        const double when = double(g_submitTimes[i & 255] - f.qpcStart) * 1000.0 / double(qpf.QuadPart);
+                        if (when >= at(ts[0]) - 12 && when <= at(ts[marks.size() - 1]) + 2)
+                        {
+                            snprintf(buf, sizeof(buf), " %.1f", when);
+                            lists += buf;
+                        }
+                    }
+                    Log("gpu long: frame %llu span %.1f ms (mean %.1f) gpu %.1f-%.1f recorded %.1f%s || lists at%s", (unsigned long long)g_r.frame, span, sumSpan / double(spans), at(ts[0]), at(ts[marks.size() - 1]),
+                        double(f.qpcSwap - f.qpcStart) * 1000.0 / double(qpf.QuadPart), line.c_str(), lists.c_str());
                 }
             }
             for (size_t i = 0; i + 1 < marks.size(); i++)
@@ -8746,7 +8770,12 @@ void SubmitLists(UINT n, ID3D12CommandList* const* lists)
     if (!g_pendingLists.empty() && g_videoShadow)
         FlushVideoCopies();
     if (!g_pendingLists.empty())
+    {
+        LARGE_INTEGER submitted;
+        QueryPerformanceCounter(&submitted);
+        g_submitTimes[g_submitCount.fetch_add(1, std::memory_order_relaxed) & 255] = submitted.QuadPart;
         g_r.queue->ExecuteCommandLists(UINT(g_pendingLists.size()), g_pendingLists.data());
+    }
     g_pendingLists.clear();
 }
 
@@ -10322,11 +10351,14 @@ void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4], bool carShader)
         {
             std::unique_lock write(g_vrProjectionMutex);
             g_vrProjection = p;
-            // The camera's lens, when it changes by more than a little (it zooms with speed).
+            // The camera's lens, when it changes by more than a little (it zooms with speed); at most every 5 s (with the mirror's
+            // camera as well, the in-car view changes it twice in every frame).
             static float loggedSy = 0;
-            if (std::fabs(p.sy - loggedSy) > 0.02f * p.sy)
+            static uint64_t loggedFrame = 0;
+            if (std::fabs(p.sy - loggedSy) > 0.02f * p.sy && (!loggedFrame || g_r.frame >= loggedFrame + 450))
             {
                 loggedSy = p.sy;
+                loggedFrame = g_r.frame;
                 Log("vr: game camera sx %.4f sy %.4f cx %.4f cy %.4f a %.6f b %.6f k %.4f (vs %016llx)", p.sx, p.sy, p.cx, p.cy, p.a, p.b, p.k, (unsigned long long)C().vsHash);
                 Log("vr: VP %.6g %.6g %.6g %.6g / %.6g %.6g %.6g %.6g / %.6g %.6g %.6g %.6g / %.6g %.6g %.6g %.6g", rows[0][0], rows[0][1], rows[0][2], rows[0][3],
                     rows[1][0], rows[1][1], rows[1][2], rows[1][3], rows[2][0], rows[2][1], rows[2][2], rows[2][3], rows[3][0], rows[3][1], rows[3][2], rows[3][3]);
@@ -10443,6 +10475,36 @@ bool VrHudLayerNoDepth(uint64_t vs)
         return v;
     }();
     return std::find(solid.begin(), solid.end(), vs) == solid.end();
+}
+
+// VR: a title's clear of its whole surface drawn as one flat rectangle, colour and depth in its vertices (PGR4: REGPU_VR_CLEAR_VS and PS,
+// x y z r g b a a vertex). On eyes of several thousand pixels that is a real cost, and it leaves the surface uncompressed for the scene
+// drawn on it. Returns the values for a real clear. REGPU_VR_DRAWN_CLEARS=1: as the title draws them.
+bool VrClearRect(const CompiledShader& vs, uint32_t initiator, const D3D12_RECT& scissor, float colour[4], float& depth)
+{
+    static const auto hash = [](const char* name) { const char* v = getenv(name); return v ? strtoull(v, nullptr, 16) : 0ull; };
+    static const uint64_t clearVs = hash("REGPU_VR_CLEAR_VS"), clearPs = hash("REGPU_VR_CLEAR_PS");
+    if (!clearVs || C().vsHash != clearVs || C().psHash != clearPs || (initiator & 0x3F) != 8 || (gpureg::Get(PA_CL_VTE_CNTL) & 0x30F) != 0x300 || vs.info.vertexFetchConstants.empty())
+        return false;
+    // Overwriting all of colour, depth and stencil (to the reference, here 0), inside the whole screen.
+    if ((gpureg::Get(RB_MODECONTROL) & 7) != 4 || (gpureg::Get(RB_COLOR_MASK) & 0xF) != 0xF || (gpureg::Get(RB_BLENDCONTROL0) & 0xFFFF) != 0x0001 || gpureg::Get(RB_DEPTHCONTROL) != 0x8777 ||
+        (gpureg::Get(RB_STENCILREFMASK) & 0xFF) != 0 || (gpureg::Get(RB_STENCILREFMASK) >> 16 & 0xFF) != 0xFF || scissor.left != 0 || scissor.top != 0 || scissor.right != LONG(kWidth) || scissor.bottom != LONG(kHeight))
+        return false;
+    const uint32_t k = vs.info.vertexFetchConstants[0], d0 = gpureg::Get(gpureg::FetchConstants + k * 2), d1 = gpureg::Get(gpureg::FetchConstants + k * 2 + 1);
+    if (((d1 >> 2) & 0xFFFFFF) * 4 != 84 || (d1 & 3) != 2)
+        return false;
+    const uint32_t* v = GuestPtr<uint32_t>(GpuPhysToGuest(d0 & 0xFFFFFFFC));
+    const auto read = [&](int i) { const uint32_t bits = __builtin_bswap32(v[i]); float f; memcpy(&f, &bits, 4); return f; };
+    const uint32_t msaa = (gpureg::Get(RB_SURFACE_INFO) >> 16) & 3;
+    float right = 0, bottom = 0;
+    for (int i = 0; i < 3; i++)
+        right = std::max(right, read(i * 7)), bottom = std::max(bottom, read(i * 7 + 1));
+    if ((right + 0.5f) * float(MsaaAcross(msaa)) < float(kWidth) || (bottom + 0.5f) * float(MsaaDown(msaa)) < float(kHeight))
+        return false;
+    depth = read(2);
+    for (int i = 0; i < 4; i++)
+        colour[i] = read(3 + i);
+    return true;
 }
 
 bool VrIsHudDraw(uint64_t vs)
@@ -11494,6 +11556,19 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
                 depth = std::clamp(ex ? std::ldexp(1.0f + float(m) / 1048576.0f, int(ex) - 15) : std::ldexp(float(m) / 1048576.0f, -14), 0.0f, 1.0f);
             }
             C().list->ClearDepthStencilView(C().dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, depth, UINT8(lc.depthValue & 0xFF), 1, &rows);
+        }
+    }
+    if (float clearColour[4], clearDepth; vrStereoDraw && WidePass() && VrClearRect(vs, initiator, scissor, clearColour, clearDepth))
+    {
+        static LiveSwitch drawnClears("REGPU_VR_DRAWN_CLEARS");
+        PassMark("vr: the frame's clear %u %u", 0, 0);
+        if (!drawnClears)
+        {
+            TransitionColor(D3D12_RESOURCE_STATE_RENDER_TARGET);
+            C().list->ClearRenderTargetView(C().rtv, clearColour, 0, nullptr);
+            C().list->ClearDepthStencilView(C().dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, clearDepth, 0, 0, nullptr);
+            TraceSkip("VR: a real clear", initiator);
+            return;
         }
     }
     if (LiveSwitch &traceWidened = g_sw_REGPU_TRACE_TILE_WIDEN; traceWidened && TileMerge::t_widened)

@@ -88,6 +88,11 @@ void GpuStart()
         _putenv_s("REGPU_VR_SCREEN_VS", "e0b5be1feb70ac93");
     if (s.screenShake > 0 && !getenv("REGPU_VR_NO_SEAT_LOCK"))
         _putenv_s("REGPU_VR_NO_SEAT_LOCK", "1"); // asked for the shake: the in-car view keeps the game's motion too
+    if (!getenv("REGPU_VR_CLEAR_VS"))
+    {
+        _putenv_s("REGPU_VR_CLEAR_VS", "9862cfa7a2bc20ec"); // the frame's clear, a drawn rectangle: a real clear in VR
+        _putenv_s("REGPU_VR_CLEAR_PS", "8c8b535864c59f02");
+    }
     if (!getenv("REGPU_VR_HUD_LAYER_VS"))
         _putenv_s("REGPU_VR_HUD_LAYER_VS", "21ea829726978ac8,3ed61a5355959e32,c8c72c62732db4c1"); // the panels' glass and their other 2D layers: no depth either
     if (!getenv("REGPU_VR_HUD_3D_VS"))
