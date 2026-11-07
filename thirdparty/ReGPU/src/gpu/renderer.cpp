@@ -2305,6 +2305,32 @@ void PassMark(const char* fmt, uint32_t a, uint32_t b)
     marks.push_back(m);
 }
 
+// VR: a frame that resolves its scene with a clear, then draws a full-screen copy to put colour and depth back (the game's motion
+// blur, with the blur off: Host::kShaderPutsSceneBack) copies 52 million pixels out and back at 5120 per eye, and exports depth
+// from a shader. Nothing needs the clear in between, so once such a draw has been seen: the clears wait until the frame's last
+// clearing resolve, the draw is skipped, and the later passes, which test another depth buffer the draw would have filled, use the
+// scene's own. A frame without the draw after all keeps its scene for that one frame; the next one is back to normal.
+// REGPU_NO_KEEP_SCENE=1: off.
+struct KeptScene
+{
+    struct Clear
+    {
+        D3D12_RECT rect{};
+        bool color = false, depth = false;
+        float colorValue[4]{}, depthValue = 0;
+        UINT8 stencil = 0;
+    };
+    std::atomic<bool> seen{ false }; // this frame's draw came
+    bool expected = false;           // last frame's did
+    bool active = false;             // this frame's clears have waited: the draw is skipped
+    uint32_t lastClearDepth = ~0u;   // the depth base of the last clearing resolve of the main view
+    uint32_t sceneDepth = ~0u, afterDepth = ~0u; // the draw's scene depth, and the one it would have filled
+    Clear pending[4];
+    uint32_t count = 0;
+    uint64_t kept = 0;
+};
+KeptScene g_kept;
+
 void SelectSurfaces(bool force)
 {
     // A colour surface is keyed by its EDRAM layout: its base and its row width in samples (pitch
@@ -2317,7 +2343,7 @@ void SelectSurfaces(bool force)
     const uint32_t surfaceInfo = gpureg::Get(RB_SURFACE_INFO);
     const uint32_t rowSamples = (surfaceInfo & 0x3FFF) * (byPitch ? 1u : MsaaAcross((surfaceInfo >> 16) & 3));
     const uint32_t colorBase = (gpureg::Get(RB_COLOR_INFO) & 0xFFF) | (byBase ? 0u : rowSamples << 12),
-                   depthBase = gpureg::Get(RB_DEPTH_INFO) & 0xFFF;
+                   depthBase = g_kept.active && (gpureg::Get(RB_DEPTH_INFO) & 0xFFF) == g_kept.afterDepth && WidePass() ? g_kept.sceneDepth : gpureg::Get(RB_DEPTH_INFO) & 0xFFF;
     if (!force && colorBase == C().colorBase && depthBase == C().depthBase)
         return;
     if (C().colorBase != ~0u && !C().worker) // (workers leave surfaces as render targets)
@@ -4458,7 +4484,7 @@ const CompiledShader* EarlyDepthFor(const CompiledShader& ps)
     if ((depthControl & 6) != 6)
         return nullptr;
     static uint64_t writing = 0, used = 0;
-    const bool show = ++writing % 500000 == 0;
+    const bool show = ++writing % 10000000 == 0;
     if (show)
         Log("early depth: %llu of %llu depth-writing draws", (unsigned long long)used, (unsigned long long)writing);
     const uint32_t colorControl = gpureg::Get(RB_COLORCONTROL);
@@ -4913,10 +4939,13 @@ ID3D12PipelineState* WaitForPipeline(const std::shared_ptr<PipelineEntry>& entry
     return entry->state.load() == 1 ? entry->pso.Get() : nullptr;
 }
 
+bool VrHudLayerNoDepth(uint64_t vs);
 PipelineKey MakePipelineKey(uint64_t vsHash, uint64_t psHash, bool depthOnly, bool cullable)
 {
     const uint32_t blend = gpureg::Get(RB_BLENDCONTROL0);
     uint32_t depth = gpureg::Get(RB_DEPTHCONTROL);
+    if ((depth & 6) && VrHudLayerNoDepth(vsHash))
+        depth &= ~6u;
     // Debug: REGPU_NO_ZTEST=a-b turns the depth test off for draws a..b-1 of the REGPU_DUMP_FRAME frame.
     static uint32_t noZFrom = 0, noZTo = 0;
     static const bool noZParsed = [] { if (const char* s = getenv("REGPU_NO_ZTEST")) sscanf(s, "%u-%u", &noZFrom, &noZTo); return true; }();
@@ -7578,7 +7607,11 @@ void Resolve()
         // centre's), so the copy rounds it as the hardware's does. REGPU_NO_RESOLVE_ALPHA2=1: as before.
         static LiveSwitch noAlpha2("REGPU_NO_RESOLVE_ALPHA2");
         const uint32_t blitFlags = (toGamma ? 1u : 0u) | (!depth && destFormat == 7 && !noAlpha2 ? 2u : 0u);
-        BlitResolve(depth, base, width, height, format, rect, depth ? 1.0f : std::ldexp(1.0f, bias), false, destRange, blitFlags);
+        // (See KeptScene: the only reader of the scene's colour before its full image is resolved is the draw that is skipped.)
+        static LiveSwitch keepNoCopy("REGPU_NO_KEEP_SCENE");
+        const bool keptCopy = !depth && !keepNoCopy && g_kept.expected && ((control >> 8) & 3) == 3 && WidePass() && (gpureg::Get(RB_DEPTH_INFO) & 0xFFF) == g_kept.sceneDepth && g_r.resolved.count(base);
+        if (!keptCopy)
+            BlitResolve(depth, base, width, height, format, rect, depth ? 1.0f : std::ldexp(1.0f, bias), false, destRange, blitFlags);
         // Temporal upscaling: each tile of the main view keeps its depth before it is cleared.
         if (g_temporal && g_scenePhase && !depth && width >= kWidth && rect.left == 0 && rect.right >= LONG(kWidth))
             CopySceneDepth(rect);
@@ -7646,6 +7679,18 @@ void Resolve()
     }
     if (!noClearExtend && !merged && surfacePitch && uint32_t(rect.right - rect.left) >= std::min<uint32_t>(surfacePitch, kWidth) && rect.left == 0)
         clearRect.bottom = PassHeight();
+    // (See KeptScene.)
+    const uint32_t clearDepthBase = gpureg::Get(RB_DEPTH_INFO) & 0xFFF;
+    if (((control >> 8) & 3) && WidePass())
+        g_kept.lastClearDepth = clearDepthBase;
+    static LiveSwitch noKeepScene("REGPU_NO_KEEP_SCENE");
+    const bool keepClear = g_kept.expected && !noKeepScene && ((control >> 8) & 3) == 3 && WidePass() && clearDepthBase == g_kept.sceneDepth && g_kept.count < 4;
+    KeptScene::Clear* keptClear = keepClear ? &g_kept.pending[g_kept.count++] : nullptr;
+    if (keepClear)
+    {
+        *keptClear = {};
+        g_kept.active = true;
+    }
     if ((control >> 8) & 1) // colour clear (ARGB)
     {
         const uint32_t c = gpureg::Get(RB_COLOR_CLEAR);
@@ -7663,7 +7708,14 @@ void Resolve()
         if (traceClears)
             Log("resolve clear: %08X rect %ld,%ld-%ld,%ld host %ld,%ld-%ld,%ld colour base %03X surface %08X worker %d", c, clearRect.left, clearRect.top, clearRect.right,
                 clearRect.bottom, hostClear.left, hostClear.top, hostClear.right, hostClear.bottom, C().colorBase, gpureg::Get(RB_SURFACE_INFO), int(C().worker));
-        C().list->ClearRenderTargetView(C().rtv, color, 1, &hostClear);
+        if (keptClear)
+        {
+            keptClear->color = true;
+            keptClear->rect = hostClear;
+            memcpy(keptClear->colorValue, color, sizeof(color));
+        }
+        else
+            C().list->ClearRenderTargetView(C().rtv, color, 1, &hostClear);
     }
     if ((control >> 9) & 1) // depth/stencil clear: depth 24 bits | stencil 8
     {
@@ -7677,7 +7729,15 @@ void Resolve()
             depth = std::clamp(depth, 0.0f, 1.0f);
         }
         const D3D12_RECT hostClear = ToHost(clearRect);
-        C().list->ClearDepthStencilView(C().dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, depth, UINT8(v & 0xFF), 1, &hostClear);
+        if (keptClear)
+        {
+            keptClear->depth = true;
+            keptClear->rect = hostClear;
+            keptClear->depthValue = depth;
+            keptClear->stencil = UINT8(v & 0xFF);
+        }
+        else
+            C().list->ClearDepthStencilView(C().dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, depth, UINT8(v & 0xFF), 1, &hostClear);
         // The EDRAM is one memory: a colour surface at the depth buffer's base is the same tiles, and a
         // whole-surface clear to zero leaves them zero (transparent black). The next colour surface
         // bound at that base starts cleared (BindSurfaces). PGR4's minimap is drawn at its
@@ -7686,7 +7746,20 @@ void Resolve()
         // REGPU_NO_ALIASED_DEPTH_CLEAR=1: colour surfaces keep their contents (A/B).
         static LiveSwitch noAliasedClear("REGPU_NO_ALIASED_DEPTH_CLEAR");
         if (v == 0 && !noAliasedClear && clearRect.left == 0 && clearRect.top == 0 && clearRect.bottom >= LONG(PassHeight()))
-            g_zeroedEdramBase = C().depthBase;
+            g_zeroedEdramBase = clearDepthBase; // (the register's: not the scene's that stands in for it, see KeptScene)
+    }
+    // The frame's last clearing resolve: the clears that waited, on the same surfaces.
+    if (g_kept.active && !keepClear && ((control >> 8) & 3) == 3 && WidePass() && clearDepthBase == g_kept.afterDepth)
+    {
+        for (uint32_t i = 0; i < g_kept.count; i++)
+        {
+            const KeptScene::Clear& k = g_kept.pending[i];
+            if (k.color)
+                C().list->ClearRenderTargetView(C().rtv, k.colorValue, 1, &k.rect);
+            if (k.depth)
+                C().list->ClearDepthStencilView(C().dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, k.depthValue, k.stencil, 1, &k.rect);
+        }
+        g_kept.count = 0;
     }
 }
 }
@@ -10111,6 +10184,29 @@ bool VrIsHudShader(uint64_t vs)
     }();
     return std::find(hud.begin(), hud.end(), vs) != hud.end();
 }
+// VR: the menus' 2D layers on the frame draw with the depth test and write on, all at one depth, each passing "greater or
+// equal" against the last by being exactly equal. Turned into the headset's HUD box their depths round differently from
+// vertex to vertex and with every head pose: layers fail against each other, and the menu flickers as if z fighting (Matt, on
+// the real headset; a still head never shows it). They draw in order, so no depth at all gives the flat game's picture.
+// Not the panels' 3D medals (REGPU_VR_HUD_3D_VS), which need it. REGPU_VR_HUD_KEEP_DEPTH=1: as the game asks.
+bool VrHudLayerNoDepth(uint64_t vs)
+{
+    static LiveSwitch keep("REGPU_VR_HUD_KEEP_DEPTH");
+    if (keep || !vr::Enabled() || !WidePass() || (C().colorBase & 0xFFF) != 0 || !VrIsHudShader(vs))
+        return false;
+    static const std::vector<uint64_t> solid = [] {
+        std::vector<uint64_t> v;
+        for (const char* p = getenv("REGPU_VR_HUD_3D_VS"); p && *p;)
+        {
+            char* end = nullptr;
+            v.push_back(strtoull(p, &end, 16));
+            p = *end ? end + 1 : end;
+        }
+        return v;
+    }();
+    return std::find(solid.begin(), solid.end(), vs) == solid.end();
+}
+
 bool VrIsHudDraw(uint64_t vs)
 {
     static const std::vector<uint64_t> screen = [] {
@@ -10341,6 +10437,18 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         if (skipThis || sweepSkip || (skipTo && g_r.frame + 1 == dumpFrame && g_r.drawsThisFrame >= skipFrom && g_r.drawsThisFrame < skipTo))
         {
             g_r.drawsThisFrame++;
+            return;
+        }
+    }
+    if (ps.tag == regpu::Host::kShaderPutsSceneBack) // (see KeptScene)
+    {
+        g_kept.sceneDepth = g_kept.lastClearDepth;
+        g_kept.afterDepth = gpureg::Get(RB_DEPTH_INFO) & 0xFFF;
+        g_kept.seen = true;
+        if (g_kept.active)
+        {
+            if (++g_kept.kept % 3000 == 1)
+                Log("kept scene: %llu full-screen copies skipped (depth %03X stands in for %03X)", (unsigned long long)g_kept.kept, g_kept.sceneDepth, g_kept.afterDepth);
             return;
         }
     }
@@ -12149,6 +12257,7 @@ void VrCopyEyes(ID3D12Resource* left, ID3D12Resource* right, bool pwl)
     vr::EyeTargets targets;
     if (!vr::BeginPublish(left, targets))
         return;
+    PassMark("vr: copy to the eyes %u %u", 0, 0);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -12189,6 +12298,9 @@ void VrCopyEyes(ID3D12Resource* left, ID3D12Resource* right, bool pwl)
 
 void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
 {
+    g_kept.expected = g_kept.seen.exchange(false) && g_kept.sceneDepth != g_kept.afterDepth;
+    g_kept.active = false;
+    g_kept.count = 0;
     if (regpu::GetHost().onSwap)
         regpu::GetHost().onSwap(g_r.frame);
     if (!g_r.ok)
@@ -12707,6 +12819,7 @@ void regpu::SetGameWidescreen(bool on) { g_gameWidescreen.store(on, std::memory_
 void RendererVrCamera(float rows[4][4]) { memcpy(rows, g_vrLastCamera, sizeof(g_vrLastCamera)); }
 
 bool regpu::VrActive() { return vr::Enabled(); }
+void regpu::VrRecentre() { vr::Recentre(); }
 
 bool regpu::VrEyeReach(float& across, float& down)
 {

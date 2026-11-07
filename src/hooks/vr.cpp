@@ -67,7 +67,7 @@ uint32_t VrRewriteShader(uint64_t hash, std::string& hlsl, bool pixel)
             "            oD.x = saturate(TFetch2D(1, float3(r0.x, r0.y, r0.x), false, tbias[1].x, float2(0.0, 0.0)).x);\n"
             "            cfpc = 0xFFFFu; continue;\n");
         Log("vr: motion blur off");
-        return 0;
+        return regpu::Host::kShaderPutsSceneBack;
     }
     if (!regpu::VrActive() || pixel)
         return 0;

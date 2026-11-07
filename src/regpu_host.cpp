@@ -86,6 +86,8 @@ void GpuStart()
     // (The final composite and the bloom chain's vertex shader: a screen filter on each eye, not a HUD element.)
     if (!getenv("REGPU_VR_SCREEN_VS"))
         _putenv_s("REGPU_VR_SCREEN_VS", "e0b5be1feb70ac93");
+    if (!getenv("REGPU_VR_HUD_3D_VS"))
+        _putenv_s("REGPU_VR_HUD_3D_VS", "d4f0a3c4018247c9,d0cb4228ca25ff92"); // of those below, the panels' 3D medals: they keep their depth
     if (!getenv("REGPU_VR_HUD_VS"))
         _putenv_s("REGPU_VR_HUD_VS", "380113a5f8092891,a6311cf11f1d88eb,da7f034395da2cd9,d4f0a3c4018247c9,d0cb4228ca25ff92"); // the HUD's and menus' 2D shaders, the panels' 3D medals
     if (s.vr && !getenv("REGPU_VR"))
@@ -166,6 +168,15 @@ void GpuStart()
     h.slowFrame = [](double ms) { SpikeDump(ms); };
     h.onSwap = [](uint64_t) {
         g_swaps.fetch_add(1, std::memory_order_relaxed);
+        // F8: recentre the seat on the head. Asked of the keyboard, not the window: in a headset the game's window often hasn't the focus.
+        static bool f8Down = false;
+        const bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        if (f8 && !f8Down && regpu::VrActive())
+        {
+            regpu::VrRecentre();
+            Log("vr: F8: recentre");
+        }
+        f8Down = f8;
     };
     std::thread(TitleLoop).detach();
     // The first boot: every shader in the executable, then the shipped pipeline list, behind PGR4's own screen.

@@ -117,6 +117,8 @@ struct Host
     // game-specific workaround: the translation stays generic). `hash` identifies the shader (the
     // debug tools print it); patched copies the title makes of it reuse the result. Returns a tag of
     // the game's choosing (0: none); draws using a tagged shader go to onDraw.
+    // kShaderPutsSceneBack: the draw only puts back the colour and depth the last clearing resolves took (see KeptScene in renderer.cpp).
+    static constexpr uint32_t kShaderPutsSceneBack = 0x53434E42;
     uint32_t (*rewriteShader)(uint64_t hash, std::string& hlsl, bool pixel) = nullptr;
     // Optional: which resolves to write back to memory, and how. Without it, the 8888 colour resolves
     // whose size is listed in REGPU_RESOLVE_WRITEBACK ("WxH,WxH") are written at once.
@@ -174,6 +176,8 @@ void SetGameWidescreen(bool on);
 // eyes are then worked out from what it already turned. `forward` is that row's x, y, z exactly as drawn.
 // VrActive: the headset is in use (false when asked for but no runtime answered).
 bool VrActive();
+// VrRecentre: the seat moves to where the head is now, at the next frame.
+void VrRecentre();
 bool VrHeadRotation(float rows[9]);
 // How far the eyes see from straight ahead, as tangents: the largest of either eye's left and right, and of up and down.
 bool VrEyeReach(float& across, float& down);
