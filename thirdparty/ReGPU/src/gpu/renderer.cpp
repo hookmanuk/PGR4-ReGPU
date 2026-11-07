@@ -6473,6 +6473,7 @@ struct VrPassMark
     std::atomic<uint64_t> value{ 0 }; // key << 40 | frame + 1
 };
 VrPassMark g_vrStereoPass[0x1000];
+bool g_vrLastWideDrawSmall = false; // the last draw on the main surface was in a small view (vrSmallView)
 VrPassMark& VrPassSlot() { return g_vrStereoPass[(C().colorBase * 0x9E3779B1u) >> 20]; }
 void VrMarkPassStereo() { VrPassSlot().value.store(uint64_t(C().colorBase) << 40 | ((g_r.frame + 1) & 0xFFFFFFFFFFull), std::memory_order_relaxed); }
 bool VrPassStereo()
@@ -6605,7 +6606,7 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     static LiveSwitch roundSize("REGPU_ROUND_RESOLVE_SIZE");
     const uint32_t hostWidth = roundSize ? uint32_t(HostX(LONG(width))) : std::max(1u, uint32_t(double(width) * ScaleX() + 1e-3));
     const uint32_t hostHeight = roundSize ? uint32_t(HostY(LONG(height))) : std::max(1u, uint32_t(double(height) * ScaleY() + 1e-3));
-    const bool stereo = VrPassStereo();
+    const bool stereo = VrPassStereo() && !g_vrLastWideDrawSmall; // (A small view is one image: see vrSmallView.)
     EnsureResolved(dest, width, height, hostWidth, hostHeight, format, stereo);
     if (RendererTracing())
         Log("resolve: -> %08X %ux%u as %ux%u host (scale %.3f x %.3f, texture %ux%u)", base, width, height, hostWidth, hostHeight, ScaleX(), ScaleY(),
@@ -11361,7 +11362,17 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // VR: both eyes in this draw, or one image?
     // (Only a query's own invisible draws stay in one eye: they count samples once. A draw that writes colour
     // inside a query must reach both eyes: the menus' whole backdrop is drawn in one.)
-    const bool vrStereoDraw = vr::Enabled() && !(g_occlusionOpen && (gpureg::Get(RB_COLOR_MASK) & 0xF) == 0) &&
+    // VR: a smaller 3D view through its own viewport in a corner of the main surface, copied out for use as a texture: PGR4's
+    // rear-view mirror. It stays one plain image in that corner. Through the eye's matrices it landed elsewhere, and the corner
+    // copied out held nothing of it (the mirrors showed plain sky). REGPU_VR_SMALL_VIEW_STEREO=1: as before.
+    static LiveSwitch smallViewStereo("REGPU_VR_SMALL_VIEW_STEREO");
+    const bool vrSmallView = vr::Enabled() && WidePass() && !smallViewStereo && (gpureg::Get(PA_CL_VTE_CNTL) & 1) != 0 &&
+        std::abs(RegFloat(PA_CL_VPORT_XSCALE)) < float(kWidth) / 2 - 1 && std::abs(RegFloat(PA_CL_VPORT_YSCALE)) < float(kHeight) / 2 - 1 && !VrIsHudShader(C().vsHash);
+    if (vr::Enabled() && WidePass())
+        g_vrLastWideDrawSmall = vrSmallView;
+    if (static std::atomic<bool> told{ false }; vrSmallView && !told.exchange(true))
+        Log("vr: a small view in a corner of the main surface (viewport %g x %g): one image", RegFloat(PA_CL_VPORT_XSCALE) * 2, std::abs(RegFloat(PA_CL_VPORT_YSCALE)) * 2);
+    const bool vrStereoDraw = vr::Enabled() && !vrSmallView && !(g_occlusionOpen && (gpureg::Get(RB_COLOR_MASK) & 0xF) == 0) &&
         (WidePass() || ((vrSamplesStereo || VrPassStereo()) && (gpureg::Get(RB_SURFACE_INFO) & 0x3FFF) > kVrMonoPitch));
     if (vrStereoDraw && !WidePass())
         VrMarkPassStereo();
