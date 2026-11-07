@@ -3,6 +3,7 @@
 // (renderer.cpp: each draw twice, the vertex shader picking the layer and the eye's matrix). The game keeps
 // drawing its own view; the eye's view comes in as a transform of its clip space, so its shaders need nothing.
 // REGPU_VR=1 turns it on. REGPU_VR_EYE=WxH overrides the runtime's recommended eye size.
+#include <vector>
 #include <cstdint>
 
 struct ID3D12Device;
@@ -38,6 +39,8 @@ struct Views
     uint64_t serial = 0; // changes when the views do
 };
 const Views& CurrentViews();
+// The headset's hidden area, per eye: a triangle list, x y as view tangents. Empty if the runtime gives none.
+const std::vector<float>& HiddenMesh(int eye);
 // The head (the eyes' mean orientation) relative to the seat, rows, x right, y up, z behind. False before the first located frame.
 bool HeadRotation(float rows[9]);
 // The eye as seen from a camera the game has already turned by `turned` (rows, same axes).

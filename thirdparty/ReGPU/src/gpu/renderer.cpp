@@ -10477,6 +10477,99 @@ bool VrHudLayerNoDepth(uint64_t vs)
     return std::find(solid.begin(), solid.end(), vs) == solid.end();
 }
 
+// VR: the lens mask. What the lenses never show (about a fifth of each eye on Matt's headset) gets the nearest depth right after the
+// frame's clear, so the scene's draws are rejected there before shading. The picture keeps the clear colour in those corners.
+// REGPU_VR_NO_LENS_MASK=1: off.
+struct VrLensMask
+{
+    bool tried = false;
+    UINT vertices = 0;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+} g_vrLensMask;
+void VrLensMaskBuild()
+{
+    VrLensMask& m = g_vrLensMask;
+    m.tried = true;
+    const vr::Views& views = vr::CurrentViews();
+    const std::vector<float>& a = vr::HiddenMesh(0), &b = vr::HiddenMesh(1);
+    if (a.empty() || a.size() != b.size() || views.eye[0].tanRight <= views.eye[0].tanLeft || views.eye[1].tanRight <= views.eye[1].tanLeft)
+    {
+        Log("vr: lens mask: none (the runtime gives no hidden area)");
+        return;
+    }
+    m.vertices = UINT(a.size() / 2);
+    std::string hlsl = "static const float2 mesh[2][" + std::to_string(m.vertices) + "] = {\n";
+    char buf[64];
+    for (int e = 0; e < 2; e++)
+    {
+        const vr::Eye& eye = views.eye[e];
+        const std::vector<float>& mesh = e ? b : a;
+        hlsl += "{";
+        for (size_t i = 0; i + 1 < mesh.size(); i += 2)
+        {
+            snprintf(buf, sizeof(buf), "float2(%.6f,%.6f),", 2 * (mesh[i] - eye.tanLeft) / (eye.tanRight - eye.tanLeft) - 1, 2 * (mesh[i + 1] - eye.tanDown) / (eye.tanUp - eye.tanDown) - 1);
+            hlsl += buf;
+        }
+        hlsl += "},\n";
+    }
+    hlsl += "};\nstruct Out { float4 pos : SV_Position; uint layer : SV_RenderTargetArrayIndex; };\n"
+            "Out main(uint id : SV_VertexID, uint inst : SV_InstanceID) { Out o; o.pos = float4(mesh[inst][id], 1, 1); o.layer = inst; return o; }\n";
+    ComPtr<ID3DBlob> vs, error, blob;
+    D3D12_ROOT_SIGNATURE_DESC rs{};
+    if (FAILED(D3DCompile(hlsl.data(), hlsl.size(), nullptr, nullptr, nullptr, "main", "vs_5_1", 0, 0, &vs, &error)) ||
+        FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
+        FAILED(g_r.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&m.root))))
+    {
+        Log("vr: lens mask failed: %s", error ? static_cast<const char*>(error->GetBufferPointer()) : "?");
+        return;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = m.root.Get();
+    pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    pd.SampleMask = UINT_MAX;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.DepthStencilState.DepthEnable = TRUE;
+    pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    pd.SampleDesc.Count = 1;
+    if (FAILED(g_r.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&m.pso))))
+    {
+        Log("vr: lens mask: the pipeline failed");
+        return;
+    }
+    Log("vr: lens mask: %u vertices an eye", m.vertices);
+}
+// After the frame's clear, with the eye's surfaces bound.
+void VrLensMaskStamp()
+{
+    static LiveSwitch off("REGPU_VR_NO_LENS_MASK");
+    if (off || g_temporal || g_sceneScale != 1.0f || g_msaa != 1)
+        return;
+    if (!g_vrLensMask.tried)
+        VrLensMaskBuild();
+    if (!g_vrLensMask.pso)
+        return;
+    auto& list = *C().list;
+    const D3D12_VIEWPORT vp{ 0, 0, float(OutputWidth()), float(OutputHeight()), 0, 1 };
+    const D3D12_RECT whole{ 0, 0, LONG(OutputWidth()), LONG(OutputHeight()) };
+    list.SetGraphicsRootSignature(g_vrLensMask.root.Get());
+    list.SetPipelineState(g_vrLensMask.pso.Get());
+    list.OMSetRenderTargets(0, nullptr, FALSE, &C().dsv);
+    list.RSSetViewports(1, &vp);
+    list.RSSetScissorRects(1, &whole);
+    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list.DrawInstanced(g_vrLensMask.vertices, 2, 0, 0);
+    // Back as the game's draws expect it.
+    list.SetGraphicsRootSignature(g_r.rootSignature.Get());
+    list.OMSetRenderTargets(1, &C().rtv, FALSE, &C().dsv);
+    g_drawState.Invalidate();
+}
+
 // VR: a title's clear of its whole surface drawn as one flat rectangle, colour and depth in its vertices (PGR4: REGPU_VR_CLEAR_VS and PS,
 // x y z r g b a a vertex). On eyes of several thousand pixels that is a real cost, and it leaves the surface uncompressed for the scene
 // drawn on it. Returns the values for a real clear. REGPU_VR_DRAWN_CLEARS=1: as the title draws them.
@@ -11556,6 +11649,9 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
                 depth = std::clamp(ex ? std::ldexp(1.0f + float(m) / 1048576.0f, int(ex) - 15) : std::ldexp(float(m) / 1048576.0f, -14), 0.0f, 1.0f);
             }
             C().list->ClearDepthStencilView(C().dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, depth, UINT8(lc.depthValue & 0xFF), 1, &rows);
+            // (The game's next tile: its depth clear took the lens mask with it.)
+            if (vrStereoDraw && WidePass())
+                VrLensMaskStamp();
         }
     }
     if (float clearColour[4], clearDepth; vrStereoDraw && WidePass() && VrClearRect(vs, initiator, scissor, clearColour, clearDepth))
@@ -11567,6 +11663,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             TransitionColor(D3D12_RESOURCE_STATE_RENDER_TARGET);
             C().list->ClearRenderTargetView(C().rtv, clearColour, 0, nullptr);
             C().list->ClearDepthStencilView(C().dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, clearDepth, 0, 0, nullptr);
+            VrLensMaskStamp();
             TraceSkip("VR: a real clear", initiator);
             return;
         }

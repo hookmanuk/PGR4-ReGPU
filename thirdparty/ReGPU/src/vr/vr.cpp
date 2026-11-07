@@ -41,6 +41,7 @@ PFN_xrGetInstanceProcAddr g_gipa = nullptr;
 XrInstance g_instance = XR_NULL_HANDLE;
 XrSystemId g_system = XR_NULL_SYSTEM_ID;
 XrSession g_session = XR_NULL_HANDLE;
+std::vector<float> g_hiddenMesh[2]; // the headset's hidden area per eye, a triangle list, x y as view tangents
 XrSpace g_space = XR_NULL_HANDLE;
 XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
 std::atomic<bool> g_running{ false };
@@ -278,6 +279,10 @@ uint32_t g_newFrames = 0, g_repeats = 0;
 
 bool Finished(const Published& p) { return p.fence && p.fence->GetCompletedValue() >= p.tick; }
 
+// REGPU_VR_TRACE: where a late headset frame's time went.
+double NowMs() { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); return double(q.QuadPart) * 1000.0 / double(f.QuadPart); }
+std::atomic<double> g_tSwapIn{ 0 }, g_tSwapOut{ 0 }, g_tPublish{ 0 }, g_tGotNewest{ 0 };
+
 // After xrWaitFrame: waits (up to 100 ms) until the GPU has finished a game frame newer than the one shown, so a slow game
 // makes the headset frame late and the runtime sees it. (Loading screens keep the headset fed through the limit.)
 void WaitForGameFrame()
@@ -290,6 +295,7 @@ void WaitForGameFrame()
             return;
         newest = g_recent[0];
     }
+    g_tGotNewest = NowMs();
     // (Checked again after each wake: a wake from an earlier frame's fence value, taken as this one's, left this one's for the
     // next frame in turn: a frame shown late and a repeat every few frames, for good.)
     while (!Finished(newest))
@@ -413,6 +419,7 @@ void FrameLoop()
         }
         XrFrameWaitInfo wait{ XR_TYPE_FRAME_WAIT_INFO };
         XrFrameState state{ XR_TYPE_FRAME_STATE };
+        const double tLoopStart = NowMs();
         auto t0 = LoopTimes::Clock::now();
         if (!Ok(pxrWaitFrame(g_session, &wait, &state), "xrWaitFrame"))
         {
@@ -451,8 +458,10 @@ void FrameLoop()
             g_token = true;
         }
         g_tokenCv.notify_all();
+        const double tToken = NowMs();
         t0 = LoopTimes::Clock::now();
         WaitForGameFrame();
+        const double tFinished = NowMs();
         g_loop.gameWait += MsSince(t0);
         g_loop.worstGameWait = std::max(g_loop.worstGameWait, MsSince(t0));
         XrFrameBeginInfo begin{ XR_TYPE_FRAME_BEGIN_INFO };
@@ -493,6 +502,12 @@ void FrameLoop()
         static const bool trace = getenv("REGPU_VR_TRACE") != nullptr;
         if (trace)
         {
+            const double tEnd = NowMs();
+            static double lastEnd = 0;
+            if (lastEnd && tEnd - lastEnd > 14.0)
+                Log("vr late: %.1f ms since the last end | xrWait %.1f | from the token: title in swap %.1f, out %.1f, published %.1f, got it %.1f, finished %.1f, ended %.1f",
+                    tEnd - lastEnd, tToken - tLoopStart, g_tSwapIn.load() - tToken, g_tSwapOut.load() - tToken, g_tPublish.load() - tToken, g_tGotNewest.load() - tToken, tFinished - tToken, tEnd - tToken);
+            lastEnd = tEnd;
             static auto last = LoopTimes::Clock::now();
             static std::string line;
             static int n = 0;
@@ -549,13 +564,28 @@ bool Preinit()
         return false;
     PFN_xrCreateInstance createInstance = nullptr;
     g_gipa(XR_NULL_HANDLE, "xrCreateInstance", reinterpret_cast<PFN_xrVoidFunction*>(&createInstance));
-    const char* extensions[] = { XR_KHR_D3D12_ENABLE_EXTENSION_NAME };
+    // The headset's hidden area, if the runtime gives it (lens mask).
+    bool haveMask = false;
+    {
+        PFN_xrEnumerateInstanceExtensionProperties enumerate = nullptr;
+        g_gipa(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties", reinterpret_cast<PFN_xrVoidFunction*>(&enumerate));
+        uint32_t n = 0;
+        if (enumerate && XR_SUCCEEDED(enumerate(nullptr, 0, &n, nullptr)))
+        {
+            std::vector<XrExtensionProperties> props(n, XrExtensionProperties{ XR_TYPE_EXTENSION_PROPERTIES });
+            if (XR_SUCCEEDED(enumerate(nullptr, n, &n, props.data())))
+                for (const auto& e : props)
+                    haveMask |= strcmp(e.extensionName, XR_KHR_VISIBILITY_MASK_EXTENSION_NAME) == 0;
+        }
+        Log("vr: runtime offers the visibility mask: %s", haveMask ? "yes" : "no");
+    }
+    const char* extensions[] = { XR_KHR_D3D12_ENABLE_EXTENSION_NAME, XR_KHR_VISIBILITY_MASK_EXTENSION_NAME };
     XrInstanceCreateInfo ci{ XR_TYPE_INSTANCE_CREATE_INFO };
     strcpy_s(ci.applicationInfo.applicationName, "PGR4 ReGPU VR");
     ci.applicationInfo.applicationVersion = 1;
     strcpy_s(ci.applicationInfo.engineName, "ReGPU");
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-    ci.enabledExtensionCount = 1;
+    ci.enabledExtensionCount = haveMask ? 2 : 1;
     ci.enabledExtensionNames = extensions;
     if (const XrResult r = createInstance(&ci, &g_instance); !XR_SUCCEEDED(r))
     {
@@ -647,7 +677,31 @@ void Start(ID3D12Device* device, ID3D12CommandQueue* queue)
     XrSessionCreateInfo sci{ XR_TYPE_SESSION_CREATE_INFO };
     sci.next = &binding;
     sci.systemId = g_system;
-    if (!Ok(pxrCreateSession(g_instance, &sci, &g_session), "xrCreateSession"))
+    const bool sessionMade = Ok(pxrCreateSession(g_instance, &sci, &g_session), "xrCreateSession");
+    if (PFN_xrGetVisibilityMaskKHR getMask = nullptr; sessionMade && XR_SUCCEEDED(g_gipa(g_instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&getMask))) && getMask)
+        for (uint32_t eye = 0; eye < 2; eye++)
+        {
+            XrVisibilityMaskKHR mask{ XR_TYPE_VISIBILITY_MASK_KHR };
+            const XrResult r = getMask(g_session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, eye, XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR, &mask);
+            std::vector<XrVector2f> v(mask.vertexCountOutput);
+            std::vector<uint32_t> ix(mask.indexCountOutput);
+            mask.vertexCapacityInput = uint32_t(v.size()), mask.vertices = v.data(), mask.indexCapacityInput = uint32_t(ix.size()), mask.indices = ix.data();
+            const XrResult r2 = v.empty() ? XR_SUCCESS : getMask(g_session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, eye, XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR, &mask);
+            double area = 0;
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+            for (const auto& q : v)
+                x0 = std::min(x0, q.x), x1 = std::max(x1, q.x), y0 = std::min(y0, q.y), y1 = std::max(y1, q.y);
+            for (size_t i = 0; i + 2 < ix.size(); i += 3)
+            {
+                const XrVector2f a = v[ix[i]], b = v[ix[i + 1]], d = v[ix[i + 2]];
+                area += std::fabs((b.x - a.x) * (d.y - a.y) - (d.x - a.x) * (b.y - a.y)) / 2;
+            }
+            for (uint32_t i : ix)
+                if (i < v.size())
+                    g_hiddenMesh[eye].push_back(v[i].x), g_hiddenMesh[eye].push_back(v[i].y);
+            Log("vr: eye %u hidden mesh: results %d %d, %zu vertices, %zu indices, x %.3f to %.3f, y %.3f to %.3f, area %.3f", eye, int(r), int(r2), v.size(), ix.size(), x0, x1, y0, y1, area);
+        }
+    if (!sessionMade)
         Fatal("vr: no session");
     XrReferenceSpaceCreateInfo space{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
     space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
@@ -862,6 +916,7 @@ void Publish(ID3D12Fence* frameFence, uint64_t frameValue)
 {
     if (g_pendingSlot < 0)
         return;
+    g_tPublish = NowMs();
     {
         std::lock_guard lock(g_publishMutex);
         // (The list keeps its order, newest first, with no gaps a reused slot left.)
@@ -889,13 +944,16 @@ void PaceGameSwap()
 {
     if (!g_enabled || !g_running)
         return;
+    g_tSwapIn = NowMs();
     std::unique_lock lock(g_tokenMutex);
     // (A limit, so a headset thread held up in the runtime can't hold up the game.)
     g_tokenCv.wait_for(lock, std::chrono::milliseconds(50), [] { return g_token; });
     g_token = false;
+    g_tSwapOut = NowMs();
 }
 
 void Recentre() { g_recentre = true; }
+const std::vector<float>& HiddenMesh(int eye) { return g_hiddenMesh[eye]; }
 uint64_t SubmittedFrames() { return g_submitted.load(std::memory_order_relaxed); }
 double DisplayPeriodSeconds() { return double(g_displayPeriod) * 1e-9; }
 } // namespace vr
