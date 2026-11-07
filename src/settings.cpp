@@ -92,6 +92,8 @@ void Load()
             g_settings.vr = value == "1";
         else if (key == "vr_eye")
             g_settings.vrEye = value;
+        else if (key == "vr_scale")
+            g_settings.vrScale = atoi(value.c_str());
         else if (key == "vr_fov")
             g_settings.vrFov = float(atof(value.c_str()));
         else if (key == "screen_shake")
@@ -123,6 +125,8 @@ void Load()
         g_settings.vr = atoi(v) != 0;
     if (const char* v = getenv("PGR4_VR_EYE"))
         g_settings.vrEye = v;
+    if (const char* v = getenv("PGR4_VR_SCALE"))
+        g_settings.vrScale = atoi(v);
     if (const char* v = getenv("PGR4_VR_FOV"))
         g_settings.vrFov = float(atof(v));
     if (const char* v = getenv("PGR4_SCREEN_SHAKE"))
@@ -230,7 +234,7 @@ void SaveSettings()
     out << "sharpness=" << s.sharpness << "\n";
     out << "anisotropy=" << s.anisotropy << "\n";
     out << "hide_shader_overlay=" << (s.hideShaderOverlay ? 1 : 0) << "\n";
-    out << "vr=" << (s.vr ? 1 : 0) << "\nvr_eye=" << s.vrEye << "\nvr_fov=" << s.vrFov << "\nscreen_shake=" << s.screenShake << "\n";
+    out << "vr=" << (s.vr ? 1 : 0) << "\nvr_eye=" << s.vrEye << "\nvr_scale=" << s.vrScale << "\nvr_fov=" << s.vrFov << "\nscreen_shake=" << s.screenShake << "\n";
     out << "wheel_strength=" << s.wheelStrength << "\nwheel_spring=" << s.wheelSpring << "\nwheel_reverse=" << (s.wheelReverse ? 1 : 0)
         << "\nwheel_rotation=" << s.wheelRotation << "\n";
     if (s.drawWorkers >= 0)

@@ -36,6 +36,10 @@
         <div><div class="toggle-title">VR</div><div class="toggle-sub">Play in the headset</div></div>
         <button class="switch" id="vr" role="switch"></button>
       </div>
+      <div class="toggle-row" id="vrScaleRow" data-tip="The picture's size in the headset, per side. 100% is the size SteamVR asks for, which SteamVR's own resolution setting also changes: if you change that, the pixels shown here update after your next VR run. Higher is sharper but much harder on the graphics card: 140% is about twice the pixels.">
+        <div><div class="toggle-title">VR resolution</div><div class="toggle-sub" id="vrScaleText">100%</div></div>
+        <input id="vrScale" type="range" min="50" max="200" step="5" value="100" aria-label="VR resolution" style="width:45%;accent-color:currentColor">
+      </div>
       <div class="toggle-row" data-tip="The camera's shake at speed and as cars pass. Off is much kinder in a headset.">
         <div><div class="toggle-title">Screen shake</div><div class="toggle-sub">Camera shake at speed</div></div>
         <button class="switch" id="screenShake" role="switch"></button>

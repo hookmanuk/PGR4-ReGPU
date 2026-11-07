@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -576,6 +577,13 @@ bool Preinit()
     g_eyeW = views[0].recommendedImageRectWidth;
     g_eyeH = views[0].recommendedImageRectHeight;
     Log("vr: runtime system \"%s\", recommended eye %ux%u (max %ux%u)", props.systemName, g_eyeW, g_eyeH, views[0].maxImageRectWidth, views[0].maxImageRectHeight);
+    // REGPU_VR_SCALE: percent of the recommended size, per side (the launcher's VR resolution), within the runtime's maximum.
+    if (const char* scale = getenv("REGPU_VR_SCALE"))
+    {
+        const double f = std::clamp(atof(scale), 50.0, 200.0) / 100.0;
+        g_eyeW = std::min(uint32_t(g_eyeW * f + 0.5), views[0].maxImageRectWidth);
+        g_eyeH = std::min(uint32_t(g_eyeH * f + 0.5), views[0].maxImageRectHeight);
+    }
     // (The runtime's maximum is advice: asked for by name, the swapchain is what decides.)
     if (const char* eye = getenv("REGPU_VR_EYE"))
         sscanf(eye, "%ux%u", &g_eyeW, &g_eyeH);
@@ -593,6 +601,8 @@ bool Preinit()
     c.fullscreen = false;
     c.vsync = false;
     c.upscaler = regpu::Config::Upscaler::Off;
+    // What the headset asks for, for the launcher's VR resolution (asking OpenXR there could start SteamVR).
+    std::ofstream(c.userDir / "vr_headset.txt") << views[0].recommendedImageRectWidth << "x" << views[0].recommendedImageRectHeight << " " << views[0].maxImageRectWidth << "x" << views[0].maxImageRectHeight << "\n";
     c.userDir /= "vr";
     std::error_code ec;
     std::filesystem::create_directories(c.userDir, ec);

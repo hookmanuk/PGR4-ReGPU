@@ -183,6 +183,10 @@ function render() {
     ? `Your disc also has ${o.missingLanguages.join(", ")} text. Those can't be picked yet.` : ""
   for (const b of $("display").children) b.classList.toggle("on", (b.dataset.full === "1") === set.fullscreen)
   for (const k of ["vsync", "skipIntro", "lowPerformance", "hideShaderOverlay", "vr", "screenShake"]) $(k).classList.toggle("on", !!set[k])
+  $("vrScaleRow").hidden = !set.vr
+  $("vrScaleRow").style.display = set.vr ? "" : "none"
+  $("vrScale").value = set.vrScale
+  showVrScale(set.vrScale)
 
   const lang = o.languages.find((l) => l.id === set.language)
   $("summary").innerHTML = ""
@@ -307,6 +311,19 @@ $("customFps").onchange = (e) => {
   change({ maxFps: f })
 }
 $("msaa").onchange = (e) => change({ msaa: +e.target.value })
+// The eye size the game will use (vr.cpp Preinit does the same sum), from the headset's size as the game last found it.
+function showVrScale(v) {
+  const h = state && state.options.vrHeadset
+  if (!h) {
+    $("vrScaleText").textContent = `${v}% of the headset's size (pixels shown after your first VR run)`
+    return
+  }
+  const side = (want, most) => Math.min(Math.floor(want * v / 100 + 0.5), most) & ~1
+  const w = side(h.width, h.maxWidth), t = side(h.height, h.maxHeight)
+  $("vrScaleText").textContent = `${v}%: ${w} \u00d7 ${t} per eye (${(w * t / 1e6).toFixed(1)} million pixels)`
+}
+$("vrScale").oninput = (e) => showVrScale(+e.target.value)
+$("vrScale").onchange = (e) => change({ vrScale: +e.target.value })
 $("anisotropy").onchange = (e) => change({ anisotropy: +e.target.value })
 $("renderScale").onchange = (e) => change({ renderScale: +e.target.value })
 $("sharpening").onchange = (e) => change({ sharpening: +e.target.value })

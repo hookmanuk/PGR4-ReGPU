@@ -270,6 +270,7 @@ public sealed class Bridge
             },
             options = new
             {
+                vrHeadset = Paths.VrHeadset(),
                 resolutions = Options.Resolutions(),
                 aspects = Options.Aspects.Select(x => new { value = x.Value, name = x.Name }),
                 fps = Options.Fps,
