@@ -289,13 +289,16 @@ void WaitForGameFrame()
             return;
         newest = g_recent[0];
     }
-    if (Finished(newest))
-        return;
-    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-    if (left <= 0)
-        return;
-    newest.fence->SetEventOnCompletion(newest.tick, g_frameEvent);
-    WaitForSingleObject(g_frameEvent, DWORD(left));
+    // (Checked again after each wake: a wake from an earlier frame's fence value, taken as this one's, left this one's for the
+    // next frame in turn: a frame shown late and a repeat every few frames, for good.)
+    while (!Finished(newest))
+    {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0)
+            return;
+        newest.fence->SetEventOnCompletion(newest.tick, g_frameEvent);
+        WaitForSingleObject(g_frameEvent, DWORD(left));
+    }
 }
 
 // A published frame into the swapchains, on the headset's queue.
