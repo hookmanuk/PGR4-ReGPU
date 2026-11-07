@@ -465,6 +465,7 @@ struct FrameResources
     UINT64 fence = 0;
     std::vector<ComPtr<ID3D12Resource>> garbage; // released once this frame's work completes
     bool timed = false; // REGPU_PERF: GPU timestamps were written for this frame
+    int64_t qpcStart = 0, qpcSwap = 0; // when this frame's recording began and ended (REGPU_PERF)
     // Extra command lists of this frame (parallel draw pieces, main list continuations).
     std::vector<std::pair<ComPtr<ID3D12CommandAllocator>, ComPtr<ID3D12GraphicsCommandList>>> pool;
     size_t poolUsed = 0;
@@ -2714,6 +2715,44 @@ void BeginFrameIfNeeded()
             UINT64 frequency = 1;
             g_r.queue->GetTimestampFrequency(&frequency);
             const double ms = double(t[frameIndex * 2 + 1] - t[frameIndex * 2]) * 1000.0 / double(frequency);
+            // The frame's timeline on one clock, from when its recording began: REGPU_PERF logs it as "pipe:".
+            {
+                UINT64 gpuNow = 0, cpuNow = 0;
+                LARGE_INTEGER qpf;
+                QueryPerformanceFrequency(&qpf);
+                if (f.qpcStart && SUCCEEDED(g_r.queue->GetClockCalibration(&gpuNow, &cpuNow)))
+                {
+                    const auto toCpuMs = [&](uint64_t gpu) {
+                        const double behind = (double(gpuNow) - double(gpu)) / double(frequency) * 1000.0;
+                        return (double(cpuNow) - double(f.qpcStart)) * 1000.0 / double(qpf.QuadPart) - behind;
+                    };
+                    static std::vector<float> rec, begin, end, span, wait;
+                    rec.push_back(float(double(f.qpcSwap - f.qpcStart) * 1000.0 / double(qpf.QuadPart)));
+                    begin.push_back(float(toCpuMs(t[frameIndex * 2])));
+                    end.push_back(float(toCpuMs(t[frameIndex * 2 + 1])));
+                    span.push_back(float(ms));
+                    if (rec.size() >= 400)
+                    {
+                        const auto stat = [](std::vector<float>& v, char* out, size_t n) {
+                            std::sort(v.begin(), v.end());
+                            double sum = 0;
+                            for (float x : v)
+                                sum += x;
+                            snprintf(out, n, "%.1f/%.1f/%.1f", sum / double(v.size()), v[v.size() / 2], v[v.size() * 99 / 100]);
+                        };
+                        char a[40], c[40], d[40], e[40];
+                        stat(rec, a, sizeof(a));
+                        stat(begin, c, sizeof(c));
+                        stat(end, d, sizeof(d));
+                        stat(span, e, sizeof(e));
+                        Log("pipe: ms from a frame's start, mean/median/p99: recorded %s | GPU starts it %s | GPU ends it %s | on the GPU %s", a, c, d, e);
+                        rec.clear();
+                        begin.clear();
+                        end.clear();
+                        span.clear();
+                    }
+                }
+            }
             const D3D12_RANGE none{ 0, 0 };
             g_timestampReadback->Unmap(0, &none);
             if (ms > 0 && ms < 1000)
@@ -2742,9 +2781,15 @@ void BeginFrameIfNeeded()
         if (g_temporal)
             BeginTemporalFrame();
     }
+    vr::SnapshotViews();
     PassMark("frame start %u%u", 0, 0);
     if (perf && g_timestamps)
+    {
         C().list->EndQuery(g_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frameIndex * 2);
+        LARGE_INTEGER qpc;
+        QueryPerformanceCounter(&qpc);
+        f.qpcStart = qpc.QuadPart;
+    }
     if (const UINT64 used = f.ringUsed.load(); used > g_ringPeak)
     {
         g_ringPeak = used;
@@ -12000,7 +12045,7 @@ void PrecompileAll()
 void VrCopyEyes(ID3D12Resource* left, ID3D12Resource* right, bool pwl)
 {
     vr::EyeTargets targets;
-    if (!vr::AcquireEyeTargets(targets))
+    if (!vr::BeginPublish(left, targets))
         return;
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -12015,7 +12060,7 @@ void VrCopyEyes(ID3D12Resource* left, ID3D12Resource* right, bool pwl)
     {
         D3D12_RESOURCE_BARRIER t = b;
         t.Transition.pResource = targets.image[i];
-        t.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        t.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
         t.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
         C().list->ResourceBarrier(1, &t);
         D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
@@ -12281,12 +12326,17 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     }
     C().list->Close();
     ID3D12CommandList* lists[] = { C().list->Real() };
+    {
+        LARGE_INTEGER qpc;
+        QueryPerformanceCounter(&qpc);
+        Frame().qpcSwap = qpc.QuadPart;
+    }
     SubmitLists(1, lists);
-    vr::Submit();
-    if (presenting)
-        PresenterPresent();
     Frame().fence = g_r.nextFence++;
     g_r.queue->Signal(g_r.fence.Get(), Frame().fence);
+    vr::Publish(g_r.fence.Get(), Frame().fence);
+    if (presenting)
+        PresenterPresent();
     overwrite::EndFrame(g_r.frameIndex, Frame().fence, g_r.frame);
     g_r.listOpen = false;
 

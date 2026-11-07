@@ -7,6 +7,7 @@
 
 struct ID3D12Device;
 struct ID3D12CommandQueue;
+struct ID3D12Fence;
 struct ID3D12Resource;
 
 namespace vr
@@ -55,15 +56,20 @@ void EyeMatrix(const Eye& eye, const Projection& p, float worldScale, float out[
 // The HUD's box: flat clip positions (x, y in -1..1, w = 1) to a plane fixed in front of the seat.
 void HudMatrix(const Eye& eye, float out[4][4]);
 
-// Frame loop, on the renderer's thread. AcquireEyeTargets gets this frame's swapchain images, in
-// RENDER_TARGET state; the renderer copies the eyes into them in the frame's last command list. Submit, after
-// that list has gone to the queue, hands them over, then waits for the next frame's slot and locates its views.
+// The headset's frames run on their own thread and queue, as in the Uncharted and Burnout VR: xrWaitFrame, the head, a token for
+// the game; then it waits for the GPU to finish a new game frame, and only then xrBeginFrame, copies it and xrEndFrame with the pose it
+// was drawn with. A slow frame makes the headset's frame late, and the runtime sees it. The renderer only publishes:
+// SnapshotViews at a frame's start (the views its draws use); at its end BeginPublish gets images, in COPY_SOURCE state, which it copies the eyes into
+// in the frame's last command list; Publish, once that list and the fence are on the queue, hands them over.
 struct EyeTargets
 {
     ID3D12Resource* image[2] = { nullptr, nullptr };
 };
-bool AcquireEyeTargets(EyeTargets& out);
-void Submit();
+void SnapshotViews();
+bool BeginPublish(ID3D12Resource* like, EyeTargets& out);
+void Publish(ID3D12Fence* frameFence, uint64_t frameValue);
+// The game's swap: one game frame per headset frame (the game's own thread, in VdSwap).
+void PaceGameSwap();
 // Recentre the seat on the head at the next located frame.
 void Recentre();
 // Frames submitted, and the runtime's display period (0 until known), for the log.

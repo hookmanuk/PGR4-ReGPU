@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 #include <unknwn.h>
 
 #define XR_USE_GRAPHICS_API_D3D12
@@ -14,6 +15,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <thread>
+#include <condition_variable>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <chrono>
@@ -38,7 +42,8 @@ XrSystemId g_system = XR_NULL_SYSTEM_ID;
 XrSession g_session = XR_NULL_HANDLE;
 XrSpace g_space = XR_NULL_HANDLE;
 XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
-bool g_running = false, g_frameBegun = false, g_shouldRender = false;
+std::atomic<bool> g_running{ false };
+bool g_shouldRender = false;
 XrTime g_displayTime = 0;
 XrDuration g_displayPeriod = 0;
 uint32_t g_eyeW = 0, g_eyeH = 0;
@@ -55,7 +60,10 @@ struct Swapchain
 };
 Swapchain g_swapchains[2];
 XrView g_xrViews[2]{};
-Views g_views;
+Views g_views;           // the views of the frame being drawn (SnapshotViews)
+XrView g_drawnViews[2]{}; // the same, as the runtime gave them
+XrView g_latestXr[2]{};
+Views g_latest;          // the headset thread's (under g_headMutex)
 std::atomic<bool> g_recentre{ true };
 XrPosef g_origin{ { 0, 0, 0, 1 }, { 0, 0, 0 } };
 std::mutex g_headMutex;
@@ -69,9 +77,16 @@ struct LoopTimes
     using Clock = std::chrono::steady_clock;
     double acquire = 0, release = 0, end = 0, wait = 0, begin = 0, locate = 0, worstEnd = 0, worstWait = 0;
     uint64_t frames = 0;
+    double gameWait = 0, worstGameWait = 0;
     Clock::time_point last = Clock::now();
 } g_loop;
+// One game frame per headset frame: each xrWaitFrame sets the token, the game's VdSwap takes it (Uncharted and Burnout).
+std::mutex g_tokenMutex;
+std::condition_variable g_tokenCv;
+bool g_token = false;
 double g_lastWaitMs = 0;
+uint32_t g_periodChanges = 0; // how often the runtime has changed the frame period
+Microsoft::WRL::ComPtr<ID3D12CommandQueue> g_runtimeQueue;
 double MsSince(LoopTimes::Clock::time_point t)
 {
     return std::chrono::duration<double, std::milli>(LoopTimes::Clock::now() - t).count();
@@ -146,6 +161,7 @@ void DefaultViews()
         e.tanLeft = -1, e.tanRight = 1, e.tanUp = 1, e.tanDown = -1;
     }
     g_views.serial = 1;
+    g_latest = g_views;
 }
 
 void LocateViews()
@@ -171,16 +187,16 @@ void LocateViews()
         g_origin.orientation = { 0, std::sin(yaw / 2), 0, std::cos(yaw / 2) };
         Log("vr: seat at %.3f %.3f %.3f, yaw %.1f", g_origin.position.x, g_origin.position.y, g_origin.position.z, yaw * 57.29578f);
     }
-    ToEye(g_xrViews[0], g_views.eye[0]);
-    ToEye(g_xrViews[1], g_views.eye[1]);
+    Eye located[2];
+    ToEye(g_xrViews[0], located[0]);
+    ToEye(g_xrViews[1], located[1]);
     if (static bool logged = false; !logged)
     {
         logged = true;
         for (int i = 0; i < 2; i++)
-            Log("vr: eye %d tangents left %.4f right %.4f up %.4f down %.4f, at %.4f %.4f %.4f", i, g_views.eye[i].tanLeft, g_views.eye[i].tanRight, g_views.eye[i].tanUp, g_views.eye[i].tanDown,
-                g_views.eye[i].position[0], g_views.eye[i].position[1], g_views.eye[i].position[2]);
+            Log("vr: eye %d tangents left %.4f right %.4f up %.4f down %.4f, at %.4f %.4f %.4f", i, located[i].tanLeft, located[i].tanRight, located[i].tanUp, located[i].tanDown,
+                located[i].position[0], located[i].position[1], located[i].position[2]);
     }
-    g_views.serial++;
     {
         // The head: halfway between the eyes' orientations (canted panels turn each eye outward).
         const XrQuaternionf inv = Conjugate(g_origin.orientation);
@@ -194,6 +210,11 @@ void LocateViews()
         const float r[9] = { x.x, y.x, z.x, x.y, y.y, z.y, x.z, y.z, z.z };
         memcpy(g_head, r, sizeof(r));
         g_headValid = true;
+        g_latest.eye[0] = located[0];
+        g_latest.eye[1] = located[1];
+        g_latest.serial++;
+        g_latestXr[0] = g_xrViews[0];
+        g_latestXr[1] = g_xrViews[1];
     }
 }
 
@@ -222,52 +243,277 @@ void PollEvents()
     }
 }
 
-// The next frame's slot: blocks until the runtime wants one (this paces the game), then its views.
-void NextFrame()
+// What the renderer has published: finished (or finishing) game frames, newest first, in images of their own.
+constexpr int kSlots = 5;
+struct Slot
 {
-    PollEvents();
-    if (!g_running || g_frameBegun)
+    Microsoft::WRL::ComPtr<ID3D12Resource> image[2];
+    bool reading = false;   // being copied to the swapchain
+    uint64_t doneValue = 0; // the headset queue's fence value that finishes the last copy
+};
+Slot g_slots[kSlots];
+struct Published
+{
+    int slot = -1;
+    ID3D12Fence* fence = nullptr;
+    uint64_t tick = 0, serial = 0;
+    XrView views[2]{};
+};
+Published g_recent[3];
+std::mutex g_publishMutex;
+std::condition_variable g_publishCv;
+uint64_t g_publishedSerial = 0, g_shownSerial = 0;
+int g_pendingSlot = -1, g_nextSlot = 0;
+ID3D12Device* g_device = nullptr;
+Microsoft::WRL::ComPtr<ID3D12CommandAllocator> g_allocators[3];
+Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> g_copyList;
+Microsoft::WRL::ComPtr<ID3D12Fence> g_copyFence;
+HANDLE g_copyEvent = nullptr, g_frameEvent = nullptr;
+uint64_t g_copyValue = 0, g_allocatorValue[3] = {};
+int g_nextAllocator = 0;
+XrView g_shownViews[2]{};
+bool g_haveShown = false;
+uint32_t g_newFrames = 0, g_repeats = 0;
+
+bool Finished(const Published& p) { return p.fence && p.fence->GetCompletedValue() >= p.tick; }
+
+// After xrWaitFrame: waits (up to 100 ms) until the GPU has finished a game frame newer than the one shown, so a slow game
+// makes the headset frame late and the runtime sees it. (Loading screens keep the headset fed through the limit.)
+void WaitForGameFrame()
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    Published newest;
+    {
+        std::unique_lock lock(g_publishMutex);
+        if (!g_publishCv.wait_until(lock, deadline, [] { return g_recent[0].slot >= 0 && g_recent[0].serial > g_shownSerial; }))
+            return;
+        newest = g_recent[0];
+    }
+    if (Finished(newest))
         return;
-    XrFrameWaitInfo wait{ XR_TYPE_FRAME_WAIT_INFO };
-    XrFrameState state{ XR_TYPE_FRAME_STATE };
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+    if (left <= 0)
+        return;
+    newest.fence->SetEventOnCompletion(newest.tick, g_frameEvent);
+    WaitForSingleObject(g_frameEvent, DWORD(left));
+}
+
+// A published frame into the swapchains, on the headset's queue.
+bool Show(const Published& p)
+{
     auto t0 = LoopTimes::Clock::now();
-    if (!Ok(pxrWaitFrame(g_session, &wait, &state), "xrWaitFrame"))
-        return;
+    for (int i = 0; i < 2; i++)
     {
-        const double ms = MsSince(t0);
-        g_loop.wait += ms;
-        g_loop.worstWait = std::max(g_loop.worstWait, ms);
-        g_lastWaitMs = ms;
+        Swapchain& s = g_swapchains[i];
+        XrSwapchainImageAcquireInfo ai{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+        if (!Ok(pxrAcquireSwapchainImage(s.handle, &ai, &s.index), "acquire"))
+            return false;
+        XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+        wi.timeout = XR_INFINITE_DURATION;
+        if (!Ok(pxrWaitSwapchainImage(s.handle, &wi), "wait image"))
+            return false;
     }
-    g_displayTime = state.predictedDisplayTime;
-    g_displayPeriod = state.predictedDisplayPeriod;
-    // xrWaitFrame paces the game: the frame limiter sits above any headset's rate. Limiting to the headset's rate as well
-    // was a second clock beating against the runtime's: at 5120 an eye, SteamVR's null headset, 88 FPS against 99 without it.
-    // REGPU_VR_HZ: a limit of its own.
-    if (static XrDuration applied = 0; g_displayPeriod && g_displayPeriod != applied)
+    g_loop.acquire += MsSince(t0);
+    const int a = g_nextAllocator;
+    g_nextAllocator = (a + 1) % 3;
+    if (g_copyFence->GetCompletedValue() < g_allocatorValue[a])
     {
-        applied = g_displayPeriod;
-        const char* hz = getenv("REGPU_VR_HZ");
-        const uint32_t rate = hz ? uint32_t(atoi(hz)) : 360u;
-        regpu::SetFrameLimit(rate, false);
-        Log("vr: display period %.2f ms, game limit %u Hz", double(g_displayPeriod) * 1e-6, rate);
+        g_copyFence->SetEventOnCompletion(g_allocatorValue[a], g_copyEvent);
+        WaitForSingleObject(g_copyEvent, 1000);
     }
-    g_shouldRender = state.shouldRender;
-    XrFrameBeginInfo begin{ XR_TYPE_FRAME_BEGIN_INFO };
-    t0 = LoopTimes::Clock::now();
-    if (!XR_SUCCEEDED(pxrBeginFrame(g_session, &begin)))
-        return;
-    g_loop.begin += MsSince(t0);
-    g_frameBegun = true;
-    t0 = LoopTimes::Clock::now();
-    LocateViews();
-    g_loop.locate += MsSince(t0);
-    if (++g_loop.frames, MsSince(g_loop.last) > 5000)
+    g_allocators[a]->Reset();
+    g_copyList->Reset(g_allocators[a].Get(), nullptr);
+    for (int i = 0; i < 2; i++)
     {
-        const double n = double(g_loop.frames), seconds = MsSince(g_loop.last) / 1000;
-        Log("vr: %.1f FPS; in the runtime, ms a frame: acquire %.2f, release %.2f, end %.2f (worst %.1f), wait %.2f (worst %.1f), begin %.2f, locate %.2f", n / seconds, g_loop.acquire / n,
-            g_loop.release / n, g_loop.end / n, g_loop.worstEnd, g_loop.wait / n, g_loop.worstWait, g_loop.begin / n, g_loop.locate / n);
-        g_loop = {};
+        ID3D12Resource* image = g_swapchains[i].images[g_swapchains[i].index].texture;
+        D3D12_RESOURCE_BARRIER t{};
+        t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        t.Transition.pResource = image;
+        t.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        t.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        g_copyList->ResourceBarrier(1, &t);
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        dst.pResource = image;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = g_slots[p.slot].image[i].Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        g_copyList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+        g_copyList->ResourceBarrier(1, &t);
+    }
+    g_copyList->Close();
+    ID3D12CommandList* lists[] = { g_copyList.Get() };
+    g_runtimeQueue->ExecuteCommandLists(1, lists);
+    const uint64_t value = ++g_copyValue;
+    g_runtimeQueue->Signal(g_copyFence.Get(), value);
+    g_allocatorValue[a] = value;
+    {
+        std::lock_guard lock(g_publishMutex);
+        g_slots[p.slot].doneValue = value;
+        g_slots[p.slot].reading = false;
+    }
+    t0 = LoopTimes::Clock::now();
+    for (Swapchain& s : g_swapchains)
+    {
+        XrSwapchainImageReleaseInfo ri{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        pxrReleaseSwapchainImage(s.handle, &ri);
+    }
+    g_loop.release += MsSince(t0);
+    g_shownViews[0] = p.views[0];
+    g_shownViews[1] = p.views[1];
+    g_haveShown = true;
+    return true;
+}
+
+void EndFrame()
+{
+    XrCompositionLayerProjectionView pv[2]{};
+    for (int i = 0; i < 2; i++)
+    {
+        pv[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+        pv[i].pose = g_shownViews[i].pose; // what the picture was drawn with: the runtime corrects it to the head now
+        pv[i].fov = g_shownViews[i].fov;
+        pv[i].subImage.swapchain = g_swapchains[i].handle;
+        pv[i].subImage.imageRect.offset = { 0, 0 };
+        pv[i].subImage.imageRect.extent = { int32_t(g_eyeW), int32_t(g_eyeH) };
+    }
+    XrCompositionLayerProjection layer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+    layer.space = g_space;
+    layer.viewCount = 2;
+    layer.views = pv;
+    const XrCompositionLayerBaseHeader* layers[] = { reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer) };
+    XrFrameEndInfo end{ XR_TYPE_FRAME_END_INFO };
+    end.displayTime = g_displayTime;
+    end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    end.layerCount = g_haveShown && g_shouldRender ? 1 : 0;
+    end.layers = layers;
+    const auto t0 = LoopTimes::Clock::now();
+    Ok(pxrEndFrame(g_session, &end), "xrEndFrame");
+    const double ms = MsSince(t0);
+    g_loop.end += ms;
+    g_loop.worstEnd = std::max(g_loop.worstEnd, ms);
+    g_submitted.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FrameLoop()
+{
+    SetThreadDescription(GetCurrentThread(), L"vr frames");
+    for (;;)
+    {
+        PollEvents();
+        if (!g_running)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        XrFrameWaitInfo wait{ XR_TYPE_FRAME_WAIT_INFO };
+        XrFrameState state{ XR_TYPE_FRAME_STATE };
+        auto t0 = LoopTimes::Clock::now();
+        if (!Ok(pxrWaitFrame(g_session, &wait, &state), "xrWaitFrame"))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        {
+            const double ms = MsSince(t0);
+            g_loop.wait += ms;
+            g_loop.worstWait = std::max(g_loop.worstWait, ms);
+            g_lastWaitMs = ms;
+        }
+        g_displayTime = state.predictedDisplayTime;
+        g_displayPeriod = state.predictedDisplayPeriod;
+        g_shouldRender = state.shouldRender;
+        // The frame limiter sits above any headset's rate: this loop and its token pace the game. REGPU_VR_HZ: a limit of its own.
+        if (static bool limited = false; !limited && g_displayPeriod)
+        {
+            limited = true;
+            const char* hz = getenv("REGPU_VR_HZ");
+            const uint32_t rate = hz ? uint32_t(atoi(hz)) : 360u;
+            regpu::SetFrameLimit(rate, false);
+            Log("vr: display period %.2f ms, game limit %u Hz", double(g_displayPeriod) * 1e-6, rate);
+        }
+        if (static XrDuration last = 0; last != g_displayPeriod)
+        {
+            last = g_displayPeriod;
+            g_periodChanges++;
+        }
+        // The head for this frame's display time, then the token, so the game's next frame renders with it.
+        t0 = LoopTimes::Clock::now();
+        LocateViews();
+        g_loop.locate += MsSince(t0);
+        {
+            std::lock_guard lock(g_tokenMutex);
+            g_token = true;
+        }
+        g_tokenCv.notify_all();
+        t0 = LoopTimes::Clock::now();
+        WaitForGameFrame();
+        g_loop.gameWait += MsSince(t0);
+        g_loop.worstGameWait = std::max(g_loop.worstGameWait, MsSince(t0));
+        XrFrameBeginInfo begin{ XR_TYPE_FRAME_BEGIN_INFO };
+        t0 = LoopTimes::Clock::now();
+        if (!XR_SUCCEEDED(pxrBeginFrame(g_session, &begin)))
+            continue;
+        g_loop.begin += MsSince(t0);
+        Published show;
+        {
+            std::lock_guard lock(g_publishMutex);
+            for (const Published& p : g_recent)
+            {
+                if (p.slot < 0 || p.serial <= g_shownSerial)
+                    break; // older ones were shown
+                if (Finished(p))
+                {
+                    show = p;
+                    g_shownSerial = p.serial;
+                    g_slots[p.slot].reading = true;
+                    break;
+                }
+            }
+        }
+        bool shown = false;
+        if (show.slot >= 0)
+        {
+            if (g_shouldRender)
+                shown = Show(show);
+            else
+            {
+                std::lock_guard lock(g_publishMutex);
+                g_slots[show.slot].reading = false;
+            }
+        }
+        (shown ? g_newFrames : g_repeats)++;
+        EndFrame();
+        // REGPU_VR_TRACE: every frame's length/time in xrWaitFrame/waiting for the game, 300 frames a line: where the spikes fall.
+        static const bool trace = getenv("REGPU_VR_TRACE") != nullptr;
+        if (trace)
+        {
+            static auto last = LoopTimes::Clock::now();
+            static std::string line;
+            static int n = 0;
+            char buf[32];
+            snprintf(buf, sizeof(buf), " %.0f/%.0f/%d", MsSince(last), g_lastWaitMs, shown ? 1 : 0);
+            last = LoopTimes::Clock::now();
+            line += buf;
+            if (++n == 200)
+            {
+                Log("vr trace:%s", line.c_str());
+                line.clear();
+                n = 0;
+            }
+        }
+        if (++g_loop.frames, MsSince(g_loop.last) > 5000)
+        {
+            const double n = double(g_loop.frames), seconds = MsSince(g_loop.last) / 1000;
+            static uint32_t lastChanges = 0;
+            Log("vr: %.1f FPS, new frames %u, repeats %u, period changes %u; ms a frame: wait %.2f (worst %.1f), for the game %.2f (worst %.1f), begin %.2f, acquire %.2f, release %.2f, end %.2f (worst %.1f), locate %.2f",
+                n / seconds, g_newFrames, g_repeats, g_periodChanges - lastChanges, g_loop.wait / n, g_loop.worstWait, g_loop.gameWait / n, g_loop.worstGameWait, g_loop.begin / n,
+                g_loop.acquire / n, g_loop.release / n, g_loop.end / n, g_loop.worstEnd, g_loop.locate / n);
+            lastChanges = g_periodChanges;
+            g_newFrames = g_repeats = 0;
+            g_loop = {};
+        }
     }
 }
 } // namespace
@@ -365,6 +611,23 @@ void Start(ID3D12Device* device, ID3D12CommandQueue* queue)
 {
     if (!g_enabled)
         return;
+    // The runtime gets a queue of its own: what it waits for on its queue (the compositor, a swapchain image) must not hold up
+    // the game's rendering (they held every frame's GPU work back 6 ms). The eyes are copied to the swapchains on it.
+    {
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_runtimeQueue))))
+            Fatal("vr: no queue for the headset");
+        queue = g_runtimeQueue.Get();
+        for (auto& a : g_allocators)
+            device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_allocators[0].Get(), nullptr, IID_PPV_ARGS(&g_copyList));
+        g_copyList->Close();
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_copyFence));
+        g_copyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_frameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_device = device;
+    }
     XrGraphicsBindingD3D12KHR binding{ XR_TYPE_GRAPHICS_BINDING_D3D12_KHR };
     binding.device = device;
     binding.queue = queue;
@@ -406,7 +669,7 @@ void Start(ID3D12Device* device, ID3D12CommandQueue* queue)
     }
     Log("vr: session on the game's device, swapchains %ux%u x%zu", g_eyeW, g_eyeH, g_swapchains[0].images.size());
     PollEvents();
-    NextFrame();
+    std::thread(FrameLoop).detach();
 }
 
 uint32_t EyeWidth() { return g_eyeW; }
@@ -523,93 +786,92 @@ void HudMatrix(const Eye& eye, float out[4][4])
     out[2][0] = 0, out[2][1] = 0, out[2][2] = dist, out[2][3] = 0;
 }
 
-bool AcquireEyeTargets(EyeTargets& out)
-{
-    if (!g_running || !g_frameBegun)
-        return false;
-    const auto t0 = LoopTimes::Clock::now();
-    for (int i = 0; i < 2; i++)
-    {
-        Swapchain& s = g_swapchains[i];
-        XrSwapchainImageAcquireInfo ai{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
-        if (!Ok(pxrAcquireSwapchainImage(s.handle, &ai, &s.index), "acquire"))
-            return false;
-        XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
-        wi.timeout = XR_INFINITE_DURATION;
-        if (!Ok(pxrWaitSwapchainImage(s.handle, &wi), "wait image"))
-            return false;
-        s.acquired = true;
-        out.image[i] = s.images[s.index].texture;
-    }
-    g_loop.acquire += MsSince(t0);
-    return true;
-}
-
-void Submit()
+void SnapshotViews()
 {
     if (!g_enabled)
         return;
-    const bool haveImages = g_swapchains[0].acquired && g_swapchains[1].acquired;
-    auto t0 = LoopTimes::Clock::now();
-    for (Swapchain& s : g_swapchains)
-        if (s.acquired)
-        {
-            XrSwapchainImageReleaseInfo ri{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-            pxrReleaseSwapchainImage(s.handle, &ri);
-            s.acquired = false;
-        }
-    g_loop.release += MsSince(t0);
-    if (g_running && g_frameBegun)
+    std::lock_guard lock(g_headMutex);
+    g_views = g_latest;
+    g_drawnViews[0] = g_latestXr[0];
+    g_drawnViews[1] = g_latestXr[1];
+}
+
+bool BeginPublish(ID3D12Resource* like, EyeTargets& out)
+{
+    if (!g_running || !g_device)
+        return false;
+    std::lock_guard lock(g_publishMutex);
+    const uint64_t copied = g_copyFence->GetCompletedValue();
+    int chosen = -1;
+    for (int i = 0; i < kSlots && chosen < 0; i++)
     {
-        XrCompositionLayerProjectionView pv[2]{};
-        for (int i = 0; i < 2; i++)
-        {
-            pv[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-            pv[i].pose = g_xrViews[i].pose;
-            pv[i].fov = g_xrViews[i].fov;
-            pv[i].subImage.swapchain = g_swapchains[i].handle;
-            pv[i].subImage.imageRect.offset = { 0, 0 };
-            pv[i].subImage.imageRect.extent = { int32_t(g_eyeW), int32_t(g_eyeH) };
-        }
-        XrCompositionLayerProjection layer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
-        layer.space = g_space;
-        layer.viewCount = 2;
-        layer.views = pv;
-        const XrCompositionLayerBaseHeader* layers[] = { reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer) };
-        XrFrameEndInfo end{ XR_TYPE_FRAME_END_INFO };
-        end.displayTime = g_displayTime;
-        end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        end.layerCount = haveImages && g_shouldRender ? 1 : 0;
-        end.layers = layers;
-        t0 = LoopTimes::Clock::now();
-        Ok(pxrEndFrame(g_session, &end), "xrEndFrame");
-        {
-            const double ms = MsSince(t0);
-            g_loop.end += ms;
-            g_loop.worstEnd = std::max(g_loop.worstEnd, ms);
-            // REGPU_VR_TRACE: every frame's length/time in xrEndFrame/in xrWaitFrame in ms, 300 frames a line: where the spikes fall.
-            static const bool trace = getenv("REGPU_VR_TRACE") != nullptr;
-            if (trace)
-            {
-                static auto last = LoopTimes::Clock::now();
-                static std::string line;
-                static int n = 0;
-                char buf[32];
-                snprintf(buf, sizeof(buf), " %.0f/%.0f/%.0f", MsSince(last), ms, g_lastWaitMs);
-                last = LoopTimes::Clock::now();
-                line += buf;
-                if (++n == 300)
-                {
-                    Log("vr trace:%s", line.c_str());
-                    line.clear();
-                    n = 0;
-                }
-            }
-        }
-        g_frameBegun = false;
-        g_submitted.fetch_add(1, std::memory_order_relaxed);
+        const int k = (g_nextSlot + i) % kSlots;
+        // (Not the newest: it may be about to be shown. An older one the headset passed over can go.)
+        if (!g_slots[k].reading && g_slots[k].doneValue <= copied && g_recent[0].slot != k)
+            chosen = k;
     }
-    NextFrame();
+    if (chosen < 0)
+        return false;
+    g_nextSlot = (chosen + 1) % kSlots;
+    for (Published& p : g_recent)
+        if (p.slot == chosen)
+            p = {};
+    Slot& slot = g_slots[chosen];
+    if (!slot.image[0])
+    {
+        D3D12_RESOURCE_DESC d = like->GetDesc();
+        d.Width = g_eyeW;
+        d.Height = g_eyeH;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        for (auto& image : slot.image)
+            if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&image))))
+                return false;
+    }
+    g_pendingSlot = chosen;
+    out.image[0] = slot.image[0].Get();
+    out.image[1] = slot.image[1].Get();
+    return true;
+}
+
+void Publish(ID3D12Fence* frameFence, uint64_t frameValue)
+{
+    if (g_pendingSlot < 0)
+        return;
+    {
+        std::lock_guard lock(g_publishMutex);
+        // (The list keeps its order, newest first, with no gaps a reused slot left.)
+        Published kept[2];
+        int n = 0;
+        for (const Published& p : g_recent)
+            if (p.slot >= 0 && n < 2)
+                kept[n++] = p;
+        g_recent[1] = kept[0];
+        g_recent[2] = kept[1];
+        Published& p = g_recent[0];
+        p = {};
+        p.slot = g_pendingSlot;
+        p.fence = frameFence;
+        p.tick = frameValue;
+        p.serial = ++g_publishedSerial;
+        p.views[0] = g_drawnViews[0];
+        p.views[1] = g_drawnViews[1];
+        g_pendingSlot = -1;
+    }
+    g_publishCv.notify_all();
+}
+
+void PaceGameSwap()
+{
+    if (!g_enabled || !g_running)
+        return;
+    std::unique_lock lock(g_tokenMutex);
+    // (A limit, so a headset thread held up in the runtime can't hold up the game.)
+    g_tokenCv.wait_for(lock, std::chrono::milliseconds(50), [] { return g_token; });
+    g_token = false;
 }
 
 void Recentre() { g_recentre = true; }

@@ -3,6 +3,7 @@
 // (memory writes, fences, interrupts, waits) and skips everything that would
 // draw. Vblank interrupts run at 60 Hz. Phase 2 replaces drawing with a
 // native renderer hooked at the D3D level.
+#include "vr/vr.h"
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -1746,6 +1747,7 @@ void PaceSwap(uint64_t frame)
             }
         }).detach();
     });
+    vr::PaceGameSwap(); // VR: one game frame per headset frame
     // Frame limiter (settings: max FPS, the display's refresh with vsync): the title's render
     // thread waits for its next frame slot. Vblanks run faster than the cap, so menus (which
     // present every second vblank) and gameplay (every vblank) both reach it.
