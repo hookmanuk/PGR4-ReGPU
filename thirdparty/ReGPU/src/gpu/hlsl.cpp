@@ -1088,11 +1088,18 @@ void VrPatch(std::string& h)
         "float4 VrEyeClip(float4 q)\n{\n"
         "    if ((vinfo.y & 256u) == 0u || (vinfo.y & 1024u) != 0u || abs(q.w - 1.0) <= 1e-4) return q;\n"
         "    const uint m = gVrEye * 4u;\n"
-        "    return float4(dot(veye[m], q), dot(veye[m + 1u], q), dot(veye[m + 2u], q), dot(veye[m + 3u], q));\n}");
+        "    precise float4 e = float4(dot(veye[m], q), dot(veye[m + 1u], q), dot(veye[m + 2u], q), dot(veye[m + 3u], q));\n    return e;\n}");
     Replace(h, "    uint index = asuint(tbias[slot].y);\n", "    uint index = NonUniformResourceIndex(VrTexture(slot));\n");
     Replace(h, "gtex[asuint(tbias[slot].y)]", "gtex[NonUniformResourceIndex(VrTexture(slot))]", true);
     // (A vertex shader's own texture fetches read the eye's copy too: particles fading against the depth.)
     Replace(h, "VSOut main(uint id : SV_VertexID)\n{\n", "VSOut main(uint id : SV_VertexID, uint inst : SV_InstanceID)\n{\n    gVrEye = inst;\n");
+    // Coplanar draws (road markings on the road, lit windows on a building) pass their depth test only when they get the very same
+    // depth as the surface under them. Each shader is compiled on its own, and the compiler may fuse and reorder this arithmetic
+    // differently in each: through the eye's matrix, whose depth row mixes in x and y, that came out a hair apart, and the
+    // markings or windows were drawn or lost depending on the build (and on early depth). precise keeps it the same everywhere.
+    Replace(h, "    float3 p = r.pos.xyz;\n", "    precise float3 p = r.pos.xyz;\n");
+    Replace(h, "    float2 ndc = float2(p.x / size.x", "    precise float2 ndc = float2(p.x / size.x");
+    Replace(h, "    float zc = p.z * w;\n", "    precise float zc = p.z * w;\n");
     // 2D geometry has w exactly 1, but a 3D vertex about a metre from the camera (w is its depth) can too: with world coordinates in
     // the hundreds, w falls on coarse steps. Such a vertex missed the eye's matrix for that frame: stray triangles flashing from
     // PGR4's dashboard as the car bounced. So w alone doesn't decide: a shader reading a camera matrix with a view in it is 3D.
@@ -1116,7 +1123,7 @@ void VrPatch(std::string& h)
         "        const uint m = inst * 4u;\n"
         "        const float4 q = r.pos;\n"
         "        if (!flat && (vinfo.y & 1024u) == 0u)\n"
-        "            r.pos = float4(dot(veye[m], q), dot(veye[m + 1u], q), dot(veye[m + 2u], q), dot(veye[m + 3u], q));\n"
+        "        {\n            precise float4 e = float4(dot(veye[m], q), dot(veye[m + 1u], q), dot(veye[m + 2u], q), dot(veye[m + 3u], q));\n            r.pos = e;\n        }\n"
         "        else if ((vinfo.y & 512u) != 0u && ((vinfo.y & 2048u) != 0u || !(abs(ndc.x) >= 0.99 && abs(ndc.y) >= 0.99)))\n        {\n"
         "            r.vrClip = float4(ndc.x - vclip.x, vclip.y - ndc.x, ndc.y - vclip.z, vclip.w - ndc.y);\n"
         "            r.pos = float4(dot(vhud[m], q), dot(vhud[m + 1u], q), dot(vhud[m + 2u], q), dot(vhud[m + 3u], q));\n"
