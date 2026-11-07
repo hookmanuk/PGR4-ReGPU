@@ -24,6 +24,7 @@ struct Settings
     std::string vrEye;                   // the eye size, "WxH" (empty: what the headset recommends, times vrScale)
     int vrScale = 100;                   // the launcher's VR resolution: percent of the headset's recommended size, per side
     float vrFov = 1.05f;                 // the game's camera sees this much past the eyes in VR (what it culls against)
+    int motionBlur = 0;                  // VR: the game's full-screen motion blur (flat always has it)
     int screenShake = -1;                // the camera's speed and passing shake: 0 off, 1 on; -1 off in VR, on flat
     // The 0.1.2 renderer threading, each -1 auto (on), 0 off, 1 on (see regpu_host.cpp):
     // draw_workers, early_fences, async_splits in settings.ini.

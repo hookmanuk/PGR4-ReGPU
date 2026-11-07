@@ -50,6 +50,25 @@ void ApplyScreenShake()
 // depth of some other place in the eye's image and vanished.
 uint32_t VrRewriteShader(uint64_t hash, std::string& hlsl, bool pixel)
 {
+    // Motion blur (setting motion_blur, VR only: off unless asked for): a full-screen draw after the scene that puts back the
+    // resolved colour and depth, smearing the colour along each pixel's movement against the last camera, 14 fetches a pixel.
+    // A quarter of a frame at 5120 per eye (12.6 -> 10.9 ms). Off: only what it puts back.
+    if (pixel && hash == 0x7a9187ce7e737c35ull && regpu::VrActive() && GetSettings().motionBlur <= 0)
+    {
+        const std::string start = "        if (cfpc == 0u)\n        {\n";
+        const size_t at = hlsl.find(start);
+        if (at == std::string::npos)
+        {
+            Log("vr: motion blur shader: its start wasn't found");
+            return 0;
+        }
+        hlsl.insert(at + start.size(),
+            "            oC0 = TFetch2D(0, float3(r0.x, r0.y, r0.x), false, tbias[0].x, float2(0.0, 0.0));\n"
+            "            oD.x = saturate(TFetch2D(1, float3(r0.x, r0.y, r0.x), false, tbias[1].x, float2(0.0, 0.0)).x);\n"
+            "            cfpc = 0xFFFFu; continue;\n");
+        Log("vr: motion blur off");
+        return 0;
+    }
     if (!regpu::VrActive() || pixel)
         return 0;
     // The menu panels' glass: it samples the frame (with the panel's contents already drawn on it) at the flat screen position it hands on in o[2].
