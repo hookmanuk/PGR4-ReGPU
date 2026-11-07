@@ -127,6 +127,9 @@ struct Driver
     bool running[wheel::kMaxBlocks] = {};
     float steering = 0;              // the eased steering force, -1 to 1
     float centre[wheel::kMaxBlocks] = {}; // the springs' eased centres
+    steady_clock::time_point resent[wheel::kMaxBlocks]; // when a block's vibration or condition last went to the device
+    steady_clock::time_point retry[wheel::kMaxBlocks];  // a block the device refused: when to ask again
+    bool unsupportedLogged[wheel::kMaxBlocks] = {};
     steady_clock::time_point updated; // the game's last steering force
     float fade = 0;
     bool driving = true; // from the game (FM2's hook): off in menus, pauses and replays; PGR4 has none
@@ -473,8 +476,8 @@ void OpenHaptic(Driver& d)
         SDL_SetHapticAutocenter(d.haptic, 0);
     if (d.features & SDL_HAPTIC_GAIN)
         SDL_SetHapticGain(d.haptic, 100);
-    Log("wheel: force feedback:%s%s%s%s%s%s%s, %d effects at once", d.features & SDL_HAPTIC_CONSTANT ? " constant" : "",
-        d.features & SDL_HAPTIC_SPRING ? " spring" : "", d.features & SDL_HAPTIC_DAMPER ? " damper" : "",
+    Log("wheel: force feedback:%s%s%s%s%s%s%s%s, %d effects at once", d.features & SDL_HAPTIC_CONSTANT ? " constant" : "",
+        d.features & SDL_HAPTIC_SINE ? " sine" : "", d.features & SDL_HAPTIC_SPRING ? " spring" : "", d.features & SDL_HAPTIC_DAMPER ? " damper" : "",
         d.features & SDL_HAPTIC_INERTIA ? " inertia" : "", d.features & SDL_HAPTIC_FRICTION ? " friction" : "",
         d.features & SDL_HAPTIC_GAIN ? " gain" : "", d.features & SDL_HAPTIC_AUTOCENTER ? " autocentre" : "",
         SDL_GetMaxHapticEffectsPlaying(d.haptic));
@@ -690,6 +693,22 @@ void Apply(Driver& d, uint32_t block, float dt)
             fx.condition.deadband[0] = Uint16(std::lround(c.deadband * 65535.0f));
             fx.condition.center[0] = Sint16(std::lround(c.center * 32767.0f));
             play = d.game.Active(block) && wheel::Felt(c);
+            // These change a little on nearly every pass, and an update is a USB write that many wheels' drivers
+            // wait for, with this lock held: only a change that can be felt goes out.
+            if (d.fx[i] >= 0 && d.sent[i].type == fx.type)
+            {
+                const auto& was = d.sent[i].condition;
+                if (std::abs(fx.condition.center[0] - was.center[0]) < 164 && std::abs(fx.condition.right_coeff[0] - was.right_coeff[0]) < 328 &&
+                    std::abs(fx.condition.left_coeff[0] - was.left_coeff[0]) < 328 && std::abs(int(fx.condition.right_sat[0]) - int(was.right_sat[0])) < 655 &&
+                    std::abs(int(fx.condition.left_sat[0]) - int(was.left_sat[0])) < 655)
+                    fx.condition = was;
+            }
+        }
+        else if ((e.type == wheel::kSine || condition) && !d.unsupportedLogged[i])
+        {
+            // Without this the road or a spring is just missing, with nothing to say why.
+            d.unsupportedLogged[i] = true;
+            Log("wheel: this wheel has no effect of the game's type %u (block %u): that force isn't played", e.type, block);
         }
     }
     int& id = d.fx[i];
@@ -708,10 +727,15 @@ void Apply(Driver& d, uint32_t block, float dt)
         id = -1;
         d.running[i] = false;
     }
+    const auto now = steady_clock::now();
     if (id < 0)
     {
+        // (Refused once, a driver goes on refusing: asked again every 5 s, not on every pass.)
+        if (now < d.retry[i])
+            return;
         if ((id = SDL_CreateHapticEffect(d.haptic, &fx)) < 0)
         {
+            d.retry[i] = now + std::chrono::seconds(5);
             static int warned = 0;
             if (warned++ < 10)
                 Log("wheel: the game's effect block %u (SDL type %u) was refused: %s", block, fx.type, SDL_GetError());
@@ -719,8 +743,16 @@ void Apply(Driver& d, uint32_t block, float dt)
         }
         d.sent[i] = fx;
     }
-    else if (memcmp(&fx, &d.sent[i], sizeof(fx)) != 0 && SDL_UpdateHapticEffect(d.haptic, id, &fx))
-        d.sent[i] = fx;
+    else if (memcmp(&fx, &d.sent[i], sizeof(fx)) != 0)
+    {
+        // At most about 120 updates a second for a vibration or a condition. (The constant force keeps its own rule above.)
+        if (fx.type == SDL_HAPTIC_CONSTANT || now - d.resent[i] >= milliseconds(8))
+        {
+            if (SDL_UpdateHapticEffect(d.haptic, id, &fx))
+                d.sent[i] = fx;
+            d.resent[i] = now;
+        }
+    }
     if (!d.running[i])
         d.running[i] = SDL_RunHapticEffect(d.haptic, id, SDL_HAPTIC_INFINITY);
 }

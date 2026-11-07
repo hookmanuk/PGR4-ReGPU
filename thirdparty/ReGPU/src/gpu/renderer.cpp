@@ -2643,6 +2643,33 @@ void BeginFrameIfNeeded()
             UINT64 frequency = 1;
             g_r.queue->GetTimestampFrequency(&frequency);
             const uint64_t* ts = t + size_t(frameIndex) * kPassMarks;
+            // REGPU_GPU_LONG=ms: the passes of each frame longer than that on the GPU, longest first.
+            static const double longMs = getenv("REGPU_GPU_LONG") ? atof(getenv("REGPU_GPU_LONG")) : 0.0;
+            if (longMs > 0 && marks.size() > 1)
+            {
+                const double toMs = 1000.0 / double(frequency);
+                const double span = double(ts[marks.size() - 1] - ts[0]) * toMs;
+                static double sumSpan = 0;
+                static uint64_t spans = 0;
+                sumSpan += span;
+                spans++;
+                if (span > longMs)
+                {
+                    std::vector<std::pair<double, size_t>> parts;
+                    for (size_t i = 0; i + 1 < marks.size(); i++)
+                        if (ts[i + 1] >= ts[i])
+                            parts.push_back({ double(ts[i + 1] - ts[i]) * toMs, i });
+                    std::sort(parts.rbegin(), parts.rend());
+                    std::string line;
+                    char buf[96];
+                    for (size_t i = 0; i < parts.size() && i < 5; i++)
+                    {
+                        snprintf(buf, sizeof(buf), " | %.2f %s", parts[i].first, marks[parts[i].second].label);
+                        line += buf;
+                    }
+                    Log("gpu long: frame %llu span %.1f ms (mean %.1f)%s", (unsigned long long)g_r.frame, span, sumSpan / double(spans), line.c_str());
+                }
+            }
             for (size_t i = 0; i + 1 < marks.size(); i++)
             {
                 if (ts[i + 1] < ts[i])
