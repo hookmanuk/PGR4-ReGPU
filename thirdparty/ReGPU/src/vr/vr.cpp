@@ -736,7 +736,7 @@ bool ProjectionFromViewProjection(const float m[4][4], Projection& p)
     return true;
 }
 
-void EyeMatrix(const Eye& eye, const Projection& p, float worldScale, float out[4][4])
+void EyeMatrix(const Eye& eye, const Projection& p, float worldScale, float out[4][4], const float* seat)
 {
     // The view position as rows over the clip position (x, y, z, w).
     const float vx[4] = { 1 / p.sx, 0, 0, -p.cx / (p.sx * p.k) };
@@ -748,9 +748,17 @@ void EyeMatrix(const Eye& eye, const Projection& p, float worldScale, float out[
     float e[3][4];
     for (int c = 0; c < 4; c++)
     {
-        const float px = vx[c] - eye.position[0] * worldScale * one[c];
-        const float py = vy[c] - eye.position[1] * worldScale * one[c];
-        const float pz = -vz[c] - eye.position[2] * worldScale * one[c];
+        float mx = vx[c], my = vy[c], mz = -vz[c];
+        if (seat)
+        {
+            const float x = mx, y = my, z = mz;
+            mx = seat[0] * x + seat[1] * y + seat[2] * z + seat[3] * one[c];
+            my = seat[4] * x + seat[5] * y + seat[6] * z + seat[7] * one[c];
+            mz = seat[8] * x + seat[9] * y + seat[10] * z + seat[11] * one[c];
+        }
+        const float px = mx - eye.position[0] * worldScale * one[c];
+        const float py = my - eye.position[1] * worldScale * one[c];
+        const float pz = mz - eye.position[2] * worldScale * one[c];
         e[0][c] = R[0] * px + R[3] * py + R[6] * pz;
         e[1][c] = R[1] * px + R[4] * py + R[7] * pz;
         e[2][c] = R[2] * px + R[5] * py + R[8] * pz;

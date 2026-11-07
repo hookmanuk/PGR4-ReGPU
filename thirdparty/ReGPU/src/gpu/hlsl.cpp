@@ -1093,6 +1093,22 @@ void VrPatch(std::string& h)
     Replace(h, "gtex[asuint(tbias[slot].y)]", "gtex[NonUniformResourceIndex(VrTexture(slot))]", true);
     // (A vertex shader's own texture fetches read the eye's copy too: particles fading against the depth.)
     Replace(h, "VSOut main(uint id : SV_VertexID)\n{\n", "VSOut main(uint id : SV_VertexID, uint inst : SV_InstanceID)\n{\n    gVrEye = inst;\n");
+    // 2D geometry has w exactly 1, but a 3D vertex about a metre from the camera (w is its depth) can too: with world coordinates in
+    // the hundreds, w falls on coarse steps. Such a vertex missed the eye's matrix for that frame: stray triangles flashing from
+    // PGR4's dashboard as the car bounced. So w alone doesn't decide: a shader reading a camera matrix with a view in it is 3D.
+    // (A matrix in c4-c7, or c20-c23 for cars; a 2D draw's holds a projection alone: see VrDrawMatrices.)
+    {
+        std::string flat = "r.pos.w == 1.0";
+        const auto noView = [](int c) {
+            const std::string a = std::to_string(c), b = std::to_string(c + 1), d = std::to_string(c + 3);
+            return " && vc[" + a + "].y == 0.0 && vc[" + a + "].z == 0.0 && vc[" + b + "].x == 0.0 && vc[" + b + "].z == 0.0 && vc[" + d + "].x == 0.0 && vc[" + d + "].y == 0.0";
+        };
+        if (h.find("(vc[4].") != std::string::npos)
+            flat += noView(4);
+        if (h.find("(vc[20].") != std::string::npos)
+            flat += noView(20);
+        Replace(h, "const bool flat = abs(r.pos.w - 1.0) <= 1e-4;", "const bool flat = " + flat + ";");
+    }
     Replace(h, "    r.pos = float4(ndc * w, zc, w);\n    return r;\n}\n",
         "    r.pos = float4(ndc * w, zc, w);\n"
         "    r.vrEye = inst;\n    r.vrLayer = inst;\n    r.vrClip = 1;\n"
@@ -1104,6 +1120,9 @@ void VrPatch(std::string& h)
         "        else if ((vinfo.y & 512u) != 0u && ((vinfo.y & 2048u) != 0u || !(abs(ndc.x) >= 0.99 && abs(ndc.y) >= 0.99)))\n        {\n"
         "            r.vrClip = float4(ndc.x - vclip.x, vclip.y - ndc.x, ndc.y - vclip.z, vclip.w - ndc.y);\n"
         "            r.pos = float4(dot(vhud[m], q), dot(vhud[m + 1u], q), dot(vhud[m + 2u], q), dot(vhud[m + 3u], q));\n"
+        // A layer without depth (renderer.cpp VrHudLayerNoDepth): held inside the depth range, or a panel seen at an angle is cut
+        // off where its depth leaves it.
+        "            if ((vinfo.y & 4096u) != 0u) r.pos.z = r.pos.w * 0.5;\n"
         "        }\n"
         "    }\n"
         "    return r;\n}\n");

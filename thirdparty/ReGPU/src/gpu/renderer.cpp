@@ -10074,6 +10074,220 @@ VrTurn g_vrTurns[64];
 std::atomic<uint32_t> g_vrTurnNext{ 0 };
 std::shared_mutex g_vrTurnMutex;
 std::atomic<uint64_t> g_verticesDrawn{ 0 }; // REGPU_PERF: vertices (indices) a frame, both eyes counted
+// VR: the in-car view. The game's camera stays steadier than the car it sits in: on its suspension the body bounces and
+// pitches against the camera, so in a headset the whole cockpit bounces around your head (Matt: "you need to counteract that
+// suspension bounce in the cockpit camera"). The view follows the body instead: the cockpit stays still around you and the
+// world moves, as from a real seat. A slow average of the body's place is where you sit; the view moves by how far the body is
+// from it.
+// The car's shaders give each part's transform into the world (c0-c3), then the camera's view-projection (c20-c23), so the part's
+// place against the camera is there in every draw. The body is the place most draws of a frame share. Draws at last frame's body use this frame's figure, exactly. The world draws first, so it uses the last
+// frame's, unnoticeable at this size; a steering wheel or road wheel, at a place of its own, too. Only a body this close to the
+// camera and staying with it counts, so other cars and the chase views change nothing. REGPU_VR_NO_SEAT_LOCK=1: off.
+struct VrSeatLock
+{
+    struct Place
+    {
+        float m[12];
+        uint32_t draws;
+    };
+    std::mutex mutex;
+    bool seated = false;
+    float seat[12]{};    // the slow average of the body's place, in the unturned view
+    float body[12]{};    // last frame's
+    float candidate[12]{};
+    uint32_t candidateFrames = 0;
+    Place places[16];    // this frame's
+    uint32_t placeCount = 0;
+    float world[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }; // what the world draws use, from last frame
+    uint32_t missed = 0;
+    std::atomic<uint32_t> serial{ 1 };
+    uint64_t exactDraws = 0;
+    float sumMoved = 0, peakMoved = 0;
+    uint32_t samples = 0;
+};
+VrSeatLock g_vrSeat;
+constexpr float kVrIdentityMove[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+
+// a * b, both rigid: 3 rows of 4.
+void VrRigidMultiply(const float a[12], const float b[12], float out[12])
+{
+    for (int r = 0; r < 3; r++)
+    {
+        const float* m = a + r * 4;
+        for (int c = 0; c < 4; c++)
+            out[r * 4 + c] = m[0] * b[c] + m[1] * b[4 + c] + m[2] * b[8 + c] + (c == 3 ? m[3] : 0.0f);
+    }
+}
+void VrRigidInverse(const float m[12], float out[12])
+{
+    for (int r = 0; r < 3; r++)
+    {
+        for (int c = 0; c < 3; c++)
+            out[r * 4 + c] = m[c * 4 + r];
+        out[r * 4 + 3] = -(m[r] * m[3] + m[4 + r] * m[7] + m[8 + r] * m[11]);
+    }
+}
+bool VrSeatNear(const float a[12], const float b[12], float move, float turn)
+{
+    for (int r = 0; r < 3; r++)
+    {
+        if (std::fabs(a[r * 4 + 3] - b[r * 4 + 3]) > move)
+            return false;
+        for (int c = 0; c < 3; c++)
+            if (std::fabs(a[r * 4 + c] - b[r * 4 + c]) > turn)
+                return false;
+    }
+    return true;
+}
+
+// This draw's part against the unturned view, if it has one close to the camera; and if it is the body, the view's move to
+// keep it at the seat. turn: as VrTurn's rows (the inverse of the camera's turn, by columns).
+bool VrSeatLockDraw(const vr::Projection& p, const float turn[9], float out[12])
+{
+    const auto* file = reinterpret_cast<const uint32_t*>(gpureg::File()) + gpureg::AluConstants;
+    const auto constant = [&](uint32_t c, uint32_t i) {
+        const uint32_t v = __builtin_bswap32(file[c * 4 + i]);
+        float f;
+        memcpy(&f, &v, 4);
+        return f;
+    };
+    if (!(p.sx > 1e-4f) || !(p.sy > 1e-4f) || !(p.k > 1e-4f) || !(std::fabs(p.b) > 1e-9f))
+        return false;
+    // c3 the bottom row of the part's transform into the world (c0-c2 its rows).
+    if (std::fabs(constant(3, 0)) > 1e-3f || std::fabs(constant(3, 1)) > 1e-3f || std::fabs(constant(3, 2)) > 1e-3f || std::fabs(constant(3, 3) - 1.0f) > 1e-3f)
+        return false;
+    // c20-c23 the camera's view-projection: the view from it, as vr::EyeMatrix's rows over the clip position.
+    float view[12], one[4];
+    for (uint32_t c = 0; c < 4; c++)
+    {
+        view[c] = constant(20, c) / p.sx - p.cx / (p.sx * p.k) * constant(23, c);
+        view[4 + c] = constant(21, c) / p.sy - p.cy / (p.sy * p.k) * constant(23, c);
+        view[8 + c] = -constant(23, c) / p.k;
+        one[c] = constant(22, c) / p.b - p.a / (p.k * p.b) * constant(23, c);
+    }
+    if (std::fabs(one[0]) > 0.02f || std::fabs(one[1]) > 0.02f || std::fabs(one[2]) > 0.02f || std::fabs(one[3] - 1.0f) > 0.02f)
+        return false;
+    float part[12], turned[12];
+    for (uint32_t r = 0; r < 3; r++)
+        for (uint32_t c = 0; c < 4; c++)
+            part[r * 4 + c] = constant(r, c);
+    VrRigidMultiply(view, part, turned);
+    const auto len = [](const float* v) { return v[0] * v[0] + v[1] * v[1] + v[2] * v[2]; };
+    const auto dot = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    if (std::fabs(len(turned) - 1) > 0.05f || std::fabs(len(turned + 4) - 1) > 0.05f || std::fabs(len(turned + 8) - 1) > 0.05f || std::fabs(dot(turned, turned + 4)) > 0.03f ||
+        std::fabs(dot(turned, turned + 8)) > 0.03f || std::fabs(dot(turned + 4, turned + 8)) > 0.03f)
+        return false;
+    // The camera inside the car (about 0.9 m from the body's origin in the in-car view); not an identity, as in the menus.
+    if (const float d2 = turned[3] * turned[3] + turned[7] * turned[7] + turned[11] * turned[11]; d2 > 1.3f * 1.3f || d2 < 0.05f * 0.05f)
+        return false;
+    // Unturned: the turn's inverse is applied to the view, so its rows undo it here.
+    const float inverse[12] = { turn[0], turn[1], turn[2], 0, turn[3], turn[4], turn[5], 0, turn[6], turn[7], turn[8], 0 };
+    const float forward[12] = { turn[0], turn[3], turn[6], 0, turn[1], turn[4], turn[7], 0, turn[2], turn[5], turn[8], 0 };
+    float place[12];
+    VrRigidMultiply(inverse, turned, place);
+    std::lock_guard lock(g_vrSeat.mutex);
+    VrSeatLock& s = g_vrSeat;
+    uint32_t i = 0;
+    for (; i < s.placeCount; i++)
+        if (VrSeatNear(place, s.places[i].m, 1e-3f, 1e-3f))
+        {
+            s.places[i].draws++;
+            break;
+        }
+    if (i == s.placeCount && s.placeCount < 16)
+    {
+        memcpy(s.places[i].m, place, sizeof(place));
+        s.places[i].draws = 1;
+        s.placeCount++;
+    }
+    if (!s.seated || !VrSeatNear(place, s.body, 0.05f, 0.03f))
+        return false;
+    float inv[12], move[12], step[12];
+    VrRigidInverse(place, inv);
+    VrRigidMultiply(s.seat, inv, move);
+    s.exactDraws++;
+    // Into the turned view, as the eye's matrix wants it.
+    VrRigidMultiply(forward, move, step);
+    VrRigidMultiply(step, inverse, out);
+    return true;
+}
+
+void VrSeatLockSwap()
+{
+    VrSeatLock& s = g_vrSeat;
+    std::lock_guard lock(s.mutex);
+    const VrSeatLock::Place* top = nullptr;
+    for (uint32_t i = 0; i < s.placeCount; i++)
+        if (!top || s.places[i].draws > top->draws)
+            top = &s.places[i];
+    float world[12];
+    memcpy(world, kVrIdentityMove, sizeof(world));
+    bool have = top && top->draws >= 8;
+    if (have && s.seated && !VrSeatNear(top->m, s.seat, 0.4f, 0.5f))
+        have = false; // (another car close by, or the camera moved)
+    if (!have)
+    {
+        if (s.seated && ++s.missed > 30)
+        {
+            s.seated = false;
+            s.candidateFrames = 0;
+            Log("vr: seat lock: off");
+        }
+        else if (s.seated)
+            memcpy(world, s.world, sizeof(world));
+    }
+    else if (!s.seated)
+    {
+        s.candidateFrames = s.candidateFrames && VrSeatNear(top->m, s.candidate, 0.15f, 0.15f) ? s.candidateFrames + 1 : 1;
+        memcpy(s.candidate, top->m, sizeof(s.candidate));
+        if (s.candidateFrames >= 45)
+        {
+            s.seated = true;
+            s.missed = 0;
+            memcpy(s.seat, top->m, sizeof(s.seat));
+            memcpy(s.body, top->m, sizeof(s.body));
+            Log("vr: seat lock: on, the body %.2f %.2f %.2f from the camera", s.seat[3], s.seat[7], s.seat[11]);
+        }
+    }
+    else
+    {
+        s.missed = 0;
+        memcpy(s.body, top->m, sizeof(s.body));
+        constexpr float kAverage = 1.0f / 180.0f; // about two seconds at 90 Hz
+        for (int i = 0; i < 12; i++)
+            s.seat[i] += (top->m[i] - s.seat[i]) * kAverage;
+        // (Back to a rotation.)
+        const auto unit = [](float* v) { const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 0) { v[0] /= l; v[1] /= l; v[2] /= l; } };
+        unit(s.seat);
+        const float d = s.seat[4] * s.seat[0] + s.seat[5] * s.seat[1] + s.seat[6] * s.seat[2];
+        s.seat[4] -= d * s.seat[0]; s.seat[5] -= d * s.seat[1]; s.seat[6] -= d * s.seat[2];
+        unit(s.seat + 4);
+        // (Not a cross product: the game's world is left-handed, and that would flip this axis.)
+        const float d0 = s.seat[8] * s.seat[0] + s.seat[9] * s.seat[1] + s.seat[10] * s.seat[2];
+        const float d1 = s.seat[8] * s.seat[4] + s.seat[9] * s.seat[5] + s.seat[10] * s.seat[6];
+        s.seat[8] -= d0 * s.seat[0] + d1 * s.seat[4]; s.seat[9] -= d0 * s.seat[1] + d1 * s.seat[5]; s.seat[10] -= d0 * s.seat[2] + d1 * s.seat[6];
+        unit(s.seat + 8);
+        float inv[12];
+        VrRigidInverse(top->m, inv);
+        VrRigidMultiply(s.seat, inv, world);
+        const float moved = std::sqrt(world[3] * world[3] + world[7] * world[7] + world[11] * world[11]);
+        s.sumMoved += moved;
+        s.peakMoved = std::max(s.peakMoved, moved);
+        if (++s.samples >= 900)
+        {
+            Log("vr: seat lock: the view moved %.1f mm on average, %.1f at most, %llu exact draws", 1000.0f * s.sumMoved / float(s.samples), 1000.0f * s.peakMoved, (unsigned long long)s.exactDraws);
+            s.samples = 0;
+            s.sumMoved = s.peakMoved = 0;
+        }
+    }
+    s.placeCount = 0;
+    if (memcmp(s.world, world, sizeof(world)) != 0)
+    {
+        memcpy(s.world, world, sizeof(world));
+        s.serial.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
 {
     static const uint32_t vpConstant = getenv("REGPU_VR_VP") ? uint32_t(atoi(getenv("REGPU_VR_VP"))) : 4u;
@@ -10151,20 +10365,38 @@ void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
     }
     const vr::Views& views = vr::CurrentViews();
     const uint64_t ps = g_vrProjectionSerial.load(std::memory_order_relaxed);
-    if (ps != t_projectionSerial || views.serial != t_viewSerial || turnChanged)
+    static LiveSwitch noSeatLock("REGPU_VR_NO_SEAT_LOCK");
+    thread_local uint32_t t_seatSerial = 0;
+    const uint32_t seatSerial = g_vrSeat.serial.load(std::memory_order_relaxed);
+    if (ps != t_projectionSerial || views.serial != t_viewSerial || turnChanged || seatSerial != t_seatSerial)
     {
         std::shared_lock read(g_vrProjectionMutex);
         t_p = g_vrProjection;
         read.unlock();
-        t_projectionSerial = ps, t_viewSerial = views.serial;
+        t_projectionSerial = ps, t_viewSerial = views.serial, t_seatSerial = seatSerial;
+        // The world's move, into this turned view.
+        float world[12];
+        {
+            std::lock_guard lock(g_vrSeat.mutex);
+            memcpy(world, g_vrSeat.world, sizeof(world));
+        }
+        const float inverse[12] = { t_turn[0], t_turn[1], t_turn[2], 0, t_turn[3], t_turn[4], t_turn[5], 0, t_turn[6], t_turn[7], t_turn[8], 0 };
+        const float forward[12] = { t_turn[0], t_turn[3], t_turn[6], 0, t_turn[1], t_turn[4], t_turn[7], 0, t_turn[2], t_turn[5], t_turn[8], 0 };
+        float step[12], worldMove[12];
+        VrRigidMultiply(forward, world, step);
+        VrRigidMultiply(step, inverse, worldMove);
         for (int i = 0; i < 2; i++)
         {
-            vr::EyeMatrix(vr::TurnedEye(views.eye[i], t_turn), t_p, worldScale, t_eye[i]);
+            vr::EyeMatrix(vr::TurnedEye(views.eye[i], t_turn), t_p, worldScale, t_eye[i], noSeatLock ? nullptr : worldMove);
             vr::HudMatrix(views.eye[i], t_hud[i]);
         }
     }
     memcpy(eye, t_eye, sizeof(t_eye));
     memcpy(hud, t_hud, sizeof(t_hud));
+    // The car we sit in: exact.
+    if (float move[12]; !noSeatLock && VrSeatLockDraw(t_p, t_turn, move))
+        for (int i = 0; i < 2; i++)
+            vr::EyeMatrix(vr::TurnedEye(views.eye[i], t_turn), t_p, worldScale, eye[i], move);
 }
 // The flat draws that go in the HUD's box: all but the game's screen filters, by vertex shader (REGPU_VR_SCREEN_VS, hashes
 // comma-separated), which stay where they are on each eye (post-processing). A HUD panel can sample the frame too (a blur
@@ -10192,7 +10424,18 @@ bool VrIsHudShader(uint64_t vs)
 bool VrHudLayerNoDepth(uint64_t vs)
 {
     static LiveSwitch keep("REGPU_VR_HUD_KEEP_DEPTH");
-    if (keep || !vr::Enabled() || !WidePass() || (C().colorBase & 0xFFF) != 0 || !VrIsHudShader(vs))
+    // (REGPU_VR_HUD_LAYER_VS: 2D layers that aren't VrIsHudShader's, such as the panels' glass.)
+    static const std::vector<uint64_t> others = [] {
+        std::vector<uint64_t> v;
+        for (const char* p = getenv("REGPU_VR_HUD_LAYER_VS"); p && *p;)
+        {
+            char* end = nullptr;
+            v.push_back(strtoull(p, &end, 16));
+            p = *end ? end + 1 : end;
+        }
+        return v;
+    }();
+    if (keep || !vr::Enabled() || !WidePass() || (C().colorBase & 0xFFF) != 0 || !(VrIsHudShader(vs) || std::find(others.begin(), others.end(), vs) != others.end()))
         return false;
     static const std::vector<uint64_t> solid = [] {
         std::vector<uint64_t> v;
@@ -11144,7 +11387,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         if (frameSurface || !hudShader)
             // (A HUD draw reading a frame-sized image is the off-screen layer of panels coming onto the frame: it goes
             // in the box whole, where a plain full-screen quad, a fade, stays over the whole view.)
-            vc->info[1] |= 256u | (vrHud ? 512u : 0u) | (hudShader ? 1024u : 0u) | (hudShader && g_drawSamplesResolve ? 2048u : 0u);
+            vc->info[1] |= 256u | (vrHud ? 512u : 0u) | (hudShader ? 1024u : 0u) | (hudShader && g_drawSamplesResolve ? 2048u : 0u) | (VrHudLayerNoDepth(C().vsHash) ? 4096u : 0u);
     }
 
     Section(5);
@@ -12298,6 +12541,8 @@ void VrCopyEyes(ID3D12Resource* left, ID3D12Resource* right, bool pwl)
 
 void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
 {
+    if (vr::Enabled())
+        VrSeatLockSwap();
     g_kept.expected = g_kept.seen.exchange(false) && g_kept.sceneDepth != g_kept.afterDepth;
     g_kept.active = false;
     g_kept.count = 0;

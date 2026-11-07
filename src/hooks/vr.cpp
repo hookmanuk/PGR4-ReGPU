@@ -69,6 +69,23 @@ uint32_t VrRewriteShader(uint64_t hash, std::string& hlsl, bool pixel)
         Log("vr: motion blur off");
         return regpu::Host::kShaderPutsSceneBack;
     }
+    // The panels' glass, its pixel shader: the place on the frame it samples came from its vertices, and interpolated along a panel
+    // seen at an angle (the head turned) it is no longer the pixel's own: the text it shows through the glass slid and squashed
+    // against the same text beneath (Matt: "another layer underneath with the same text and the top layer squashes down").
+    // The pixel's position instead. REGPU_VR_GLASS_INTERPOLATED=1: as before.
+    if (pixel && hash == 0xb52fda521e70fc9dull && regpu::VrActive() && !getenv("REGPU_VR_GLASS_INTERPOLATED"))
+    {
+        const std::string from = "    float4 r2 = input.o[2];\n";
+        const size_t at = hlsl.find(from);
+        if (at == std::string::npos)
+        {
+            Log("vr: panel glass pixel shader: its input wasn't found");
+            return 0;
+        }
+        hlsl.replace(at, from.size(), "    float4 r2 = float4(input.pos.xy * pinfo2.yz / float2(1280.0, 720.0), input.o[2].zw);\n");
+        Log("vr: panel glass pixel shader: samples the frame at the pixel's position");
+        return 0;
+    }
     if (!regpu::VrActive() || pixel)
         return 0;
     // The menu panels' glass: it samples the frame (with the panel's contents already drawn on it) at the flat screen position it hands on in o[2].
