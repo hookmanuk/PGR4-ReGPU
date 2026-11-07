@@ -411,6 +411,8 @@ struct ResolvedTexture
     // VR: the right eye's image and depth pack, when the pass was drawn in stereo (the left eye's are above).
     ComPtr<ID3D12Resource> right, packedRight;
     bool stereo = false;
+    mutable uint64_t rightRead = 0; // the frame a draw last read the right eye's copy
+    uint64_t rightFrame = 0;        // the frame it was last made
     // Guest memory under the image when it was resolved (our resolves don't write it): if the title
     // later puts something else there (a CPU-made texture), the resolve is stale (see ResolvedFor).
     uint64_t memHash = 0, memChecked = 0;
@@ -692,6 +694,8 @@ void regpu::SetAnisotropy(int maxAnisotropy)
 
 void regpu::SetOutputSize(uint32_t width, uint32_t height)
 {
+    if (vr::Enabled())
+        return; // the eyes are the headset's size
     if (width && height)
         g_outputRequest.store(uint64_t(width) << 32 | height, std::memory_order_relaxed);
 }
@@ -5333,6 +5337,9 @@ ID3D12Resource* VrRightTexture(const TextureFetch& fetch, ID3D12Resource* left)
     const ResolvedTexture* r = ResolvedFor(fetch);
     if (!r || !r->stereo || !left)
         return nullptr;
+    r->rightRead = g_r.frame; // (a benign race between draw workers: any of them writes this frame)
+    if (r->rightFrame != r->frame) // not made this frame: the left eye's serves until it is
+        return nullptr;
     if (left == r->resource.Get())
         return r->right.Get();
     if (left == r->packed.Get())
@@ -6252,6 +6259,8 @@ void EnsureResolved(ResolvedTexture& dest, uint32_t width, uint32_t height, uint
         std::swap(a.format, b.format);
         std::swap(a.swapped, b.swapped);
         std::swap(a.right, b.right);
+        std::swap(a.rightRead, b.rightRead);
+        std::swap(a.rightFrame, b.rightFrame);
         std::swap(a.stereo, b.stereo);
     };
     if (!dest.resource || dest.width != width || dest.height != height || dest.hostWidth != hostWidth || dest.hostHeight != hostHeight ||
@@ -6373,9 +6382,16 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     if (sr.right <= sr.left || sr.bottom <= sr.top || f.descriptorsUsed >= kDescriptorsPerFrame)
         return;
 
-    for (UINT eye = 0; eye < (stereo ? 2u : 1u); eye++)
+    // The right eye's copy is made only for images a draw has read it from lately (each frame's first
+    // resolve of a new image makes it, so a read finds it): several of the frame's full-screen resolves are never
+    // read in stereo, and each costs a full-screen blit. REGPU_VR_ALL_RIGHT_RESOLVES=1 makes them all.
+    static LiveSwitch allRight("REGPU_VR_ALL_RIGHT_RESOLVES");
+    const bool makeRight = stereo && (allRight || dest.rightRead + 120 >= g_r.frame || g_r.frame % 120 == 0);
+    for (UINT eye = 0; eye < (makeRight ? 2u : 1u); eye++)
     {
     ID3D12Resource* const destImage = eye ? dest.right.Get() : dest.resource.Get();
+    if (eye)
+        dest.rightFrame = g_r.frame;
     const UINT slot = f.descriptorBase + f.descriptorsUsed++;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format = depth ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : kColorFormat;
@@ -6394,13 +6410,14 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     const auto rtv = g_r.blitRtvHeap->GetCPUDescriptorHandleForHeapStart();
     C().list->CreateRenderTargetView(g_r.device, destImage, rtv); // in order with the recorded commands
 
+    // (The source's transition once, however many eyes: a render target's barrier is what costs here.)
     D3D12_RESOURCE_BARRIER b[2]{};
     UINT barriers = 1;
     b[0].Type = b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b[0].Transition.pResource = destImage;
     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    if (depth)
+    if (depth && eye == 0)
     {
         b[1].Transition.pResource = C().depth.Get();
         b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -6408,7 +6425,7 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
         b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         barriers = 2;
     }
-    else
+    else if (!depth)
         TransitionColor(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     C().list->ResourceBarrier(barriers, b);
 
@@ -6494,10 +6511,19 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     }
 
     std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
-    std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
-    C().list->ResourceBarrier(barriers, b);
-    TransitionColor(D3D12_RESOURCE_STATE_RENDER_TARGET);
+    C().list->ResourceBarrier(1, b);
     } // eye
+    if (depth)
+    {
+        D3D12_RESOURCE_BARRIER back{};
+        back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        back.Transition.pResource = C().depth.Get();
+        back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        back.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        back.Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        C().list->ResourceBarrier(1, &back);
+    }
+    TransitionColor(D3D12_RESOURCE_STATE_RENDER_TARGET);
     // Back to the main targets and root signature.
     C().list->OMSetRenderTargets(1, &C().rtv, FALSE, &C().dsv);
     C().list->SetGraphicsRootSignature(g_r.rootSignature.Get());
@@ -9641,6 +9667,7 @@ struct VrTurn
 VrTurn g_vrTurns[64];
 std::atomic<uint32_t> g_vrTurnNext{ 0 };
 std::shared_mutex g_vrTurnMutex;
+std::atomic<uint64_t> g_verticesDrawn{ 0 }; // REGPU_PERF: vertices (indices) a frame, both eyes counted
 void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
 {
     static const uint32_t vpConstant = getenv("REGPU_VR_VP") ? uint32_t(atoi(getenv("REGPU_VR_VP"))) : 4u;
@@ -11104,6 +11131,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             // REGPU_VR_ONE_EYE (live, measuring only): the left eye alone, what the second instance costs.
             static LiveSwitch oneEye("REGPU_VR_ONE_EYE");
             const UINT instances = vrStereoDraw && !oneEye ? 2 : 1;
+            g_verticesDrawn.fetch_add(uint64_t(indexedCount ? indexedCount : directIndex ? directVertices : UINT(list.size())) * instances, std::memory_order_relaxed);
             if (indexedCount)
                 C().list->DrawIndexedInstanced(indexedCount, instances, 0, 0, 0);
             else
@@ -11334,6 +11362,8 @@ void RendererOnSwap(uint64_t frameNumber, uint32_t frontBuffer)
         if (perf)
             Log("perf:   cpu%s | slowest frame %.1f ms, %llu over 20 ms", RegpuGuestCpuUsage(window).c_str(), g_perf.maxFrame,
                 (unsigned long long)g_perf.slowFrames);
+        if (perf && g_perf.frames)
+            Log("perf:   vertices drawn %.2f million a frame", double(g_verticesDrawn.exchange(0)) / 1e6 / double(g_perf.frames));
         if (perf && g_perf.frames)
             Log("perf:   waiting on host GPU %.2f ms/frame | GPU time %.2f ms/frame (worst %.1f)", g_gpuWaitSeconds * 1000.0 / g_perf.frames,
                 g_gpuFrames ? g_gpuFrameMs / g_gpuFrames : 0.0, g_gpuFrameMaxMs);
@@ -11837,6 +11867,9 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     static LiveSwitch vrNoMirror("REGPU_VR_NO_MIRROR");
     const bool presenting = fromResolve && !vrNoMirror && PresenterRecordCopy(C().list->Real(), shown, overlay, kOverlayW, kOverlayH);
     // VR: the frame's eyes to the runtime's images.
+    // (The front buffer is read here, not by a draw: this is what keeps its right eye's resolve coming.)
+    if (vr::Enabled() && fromResolve)
+        it->second.rightRead = g_r.frame;
     if (vr::Enabled() && fromResolve && it->second.stereo && it->second.right)
         VrCopyEyes(shown, it->second.right.Get(), it->second.guestFormat == 7);
     {
@@ -12293,6 +12326,8 @@ std::string RendererDrawStats()
 void regpu::SetGameWidescreen(bool on) { g_gameWidescreen.store(on, std::memory_order_relaxed); }
 
 void RendererVrCamera(float rows[4][4]) { memcpy(rows, g_vrLastCamera, sizeof(g_vrLastCamera)); }
+
+bool regpu::VrActive() { return vr::Enabled(); }
 
 bool regpu::VrHeadRotation(float rows[9]) { return vr::Enabled() && vr::HeadRotation(rows); }
 

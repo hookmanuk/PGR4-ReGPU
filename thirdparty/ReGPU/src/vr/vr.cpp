@@ -172,6 +172,13 @@ void LocateViews()
     }
     ToEye(g_xrViews[0], g_views.eye[0]);
     ToEye(g_xrViews[1], g_views.eye[1]);
+    if (static bool logged = false; !logged)
+    {
+        logged = true;
+        for (int i = 0; i < 2; i++)
+            Log("vr: eye %d tangents left %.4f right %.4f up %.4f down %.4f, at %.4f %.4f %.4f", i, g_views.eye[i].tanLeft, g_views.eye[i].tanRight, g_views.eye[i].tanUp, g_views.eye[i].tanDown,
+                g_views.eye[i].position[0], g_views.eye[i].position[1], g_views.eye[i].position[2]);
+    }
     g_views.serial++;
     {
         // The head: halfway between the eyes' orientations (canted panels turn each eye outward).
@@ -484,7 +491,7 @@ void EyeMatrix(const Eye& eye, const Projection& p, float worldScale, float out[
 void HudMatrix(const Eye& eye, float out[4][4])
 {
     static const float dist = getenv("REGPU_VR_HUD_DIST") ? float(atof(getenv("REGPU_VR_HUD_DIST"))) : 2.0f;
-    static const float width = getenv("REGPU_VR_HUD_WIDTH") ? float(atof(getenv("REGPU_VR_HUD_WIDTH"))) : 2.4f;
+    static const float width = getenv("REGPU_VR_HUD_WIDTH") ? float(atof(getenv("REGPU_VR_HUD_WIDTH"))) : 3.2f;
     static const float down = getenv("REGPU_VR_HUD_DOWN") ? float(atof(getenv("REGPU_VR_HUD_DOWN"))) : 0.0f;
     const float height = width * 9.0f / 16.0f;
     // A point of the plane as rows over (x, y, z, 1).

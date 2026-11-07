@@ -66,6 +66,8 @@ void TitleLoop()
 }
 }
 
+uint32_t VrRewriteShader(uint64_t hash, std::string& hlsl, bool pixel);
+
 void GpuStart()
 {
     const Settings& s = GetSettings();
@@ -163,6 +165,7 @@ void GpuStart()
     h.staticShaders = StaticShaders;
     h.staticShadersSaved = StaticShadersSaved;
     h.bootScreen = BootScreenCompose;
+    h.rewriteShader = VrRewriteShader; // hooks/vr.cpp
     h.pipelineSeed = [] { return kPipelineSeed; };
     if (getenv("PGR4_BOOTSCREEN_PREVIEW"))
         BootScreenPreview();

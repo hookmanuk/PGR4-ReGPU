@@ -60,12 +60,14 @@ public sealed class GameSettings
     public bool WheelReverse { get; set; }
     public int WheelRotation { get; set; }
     public bool HideShaderOverlay { get; set; } = true; // on unless turned off
+    public bool Vr { get; set; }           // play in the headset (OpenXR)
+    public bool ScreenShake { get; set; }  // the camera's speed and passing shake: off unless turned on
     // FSR 1 (upscaler=fsr1): the scene's share of the resolution per axis, one of the game's presets
     // (Options.RenderScale; 100 = native), and its sharpening 0-100 (sharpness 0-1). Off at 100 and 0.
     public int RenderScale { get; set; } = 100;
     public int Sharpening { get; set; }
 
-    static readonly string[] Known = ["profile", "resolution", "aspect", "fullscreen", "vsync", "max_fps", "msaa", "enhance", "skip_intro", "low_performance", "language", "anisotropy", "hide_shader_overlay", "upscaler", "upscale_quality", "sharpness", "wheel_strength", "wheel_spring", "wheel_reverse", "wheel_rotation"];
+    static readonly string[] Known = ["vr", "screen_shake", "profile", "resolution", "aspect", "fullscreen", "vsync", "max_fps", "msaa", "enhance", "skip_intro", "low_performance", "language", "anisotropy", "hide_shader_overlay", "upscaler", "upscale_quality", "sharpness", "wheel_strength", "wheel_spring", "wheel_reverse", "wheel_rotation"];
     // upscale_quality's presets (src/settings.cpp SceneScale): native, 1.5x, 1.7x, 2x and 3x per axis.
     static readonly int[] QualityScale = [100, 67, 59, 50, 33];
 
@@ -98,6 +100,8 @@ public sealed class GameSettings
                 case "msaa": s.Msaa = int.TryParse(v, out var m) ? m : 1; break;
                 case "enhance": break; // (enhanced lighting is off for now)
                 case "skip_intro": s.SkipIntro = v == "1"; break;
+                case "vr": s.Vr = v == "1"; break;
+                case "screen_shake": s.ScreenShake = v == "1"; break;
                 case "low_performance": s.LowPerformance = v == "1"; break;
                 case "language": s.Language = int.TryParse(v, out var l) && l > 0 ? l : 1; break;
             }
@@ -119,6 +123,7 @@ public sealed class GameSettings
         sb.Append($"resolution={Resolution}\naspect={Aspect}\nfullscreen={B(Fullscreen)}\nvsync={B(Vsync)}\n");
         sb.Append($"max_fps={Math.Clamp(MaxFps, 30, 360)}\nmsaa={Msaa}\nenhance=0\nskip_intro={B(SkipIntro)}\nlow_performance={B(LowPerformance)}\nlanguage={Language}\n");
         sb.Append($"anisotropy={(Anisotropy < 0 ? -1 : Math.Clamp(Anisotropy, 0, 16))}\nhide_shader_overlay={B(HideShaderOverlay)}\n");
+        sb.Append($"vr={B(Vr)}\nscreen_shake={B(ScreenShake)}\n");
         sb.Append($"wheel_strength={Math.Clamp(WheelStrength, 0, 100)}\nwheel_spring={Math.Clamp(WheelSpring, 0, 100)}\nwheel_reverse={B(WheelReverse)}\nwheel_rotation={Math.Clamp(WheelRotation, 0, 3600)}\n");
         // The nearest preset to the render scale; FSR 1 on below 100% or with sharpening.
         var quality = Array.IndexOf(QualityScale, QualityScale.MinBy(p => Math.Abs(p - Math.Clamp(RenderScale, 33, 100))));

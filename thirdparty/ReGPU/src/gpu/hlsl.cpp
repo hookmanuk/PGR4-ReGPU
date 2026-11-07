@@ -1084,10 +1084,15 @@ void VrPatch(std::string& h)
         "static uint gVrEye = 0;\n"
         "uint VrTexture(uint slot)\n{\n"
         "    const uint i = asuint(tbias[slot].y);\n"
-        "    return gVrEye != 0u ? i >> 16 : i & 0xFFFFu;\n}");
+        "    return gVrEye != 0u ? i >> 16 : i & 0xFFFFu;\n}\n"
+        "float4 VrEyeClip(float4 q)\n{\n"
+        "    if ((vinfo.y & 256u) == 0u || abs(q.w - 1.0) <= 1e-4) return q;\n"
+        "    const uint m = gVrEye * 4u;\n"
+        "    return float4(dot(veye[m], q), dot(veye[m + 1u], q), dot(veye[m + 2u], q), dot(veye[m + 3u], q));\n}");
     Replace(h, "    uint index = asuint(tbias[slot].y);\n", "    uint index = NonUniformResourceIndex(VrTexture(slot));\n");
     Replace(h, "gtex[asuint(tbias[slot].y)]", "gtex[NonUniformResourceIndex(VrTexture(slot))]", true);
-    Replace(h, "VSOut main(uint id : SV_VertexID)\n{\n", "VSOut main(uint id : SV_VertexID, uint inst : SV_InstanceID)\n{\n");
+    // (A vertex shader's own texture fetches read the eye's copy too: particles fading against the depth.)
+    Replace(h, "VSOut main(uint id : SV_VertexID)\n{\n", "VSOut main(uint id : SV_VertexID, uint inst : SV_InstanceID)\n{\n    gVrEye = inst;\n");
     Replace(h, "    r.pos = float4(ndc * w, zc, w);\n    return r;\n}\n",
         "    r.pos = float4(ndc * w, zc, w);\n"
         "    r.vrEye = inst;\n    r.vrLayer = inst;\n    r.vrClip = 1;\n"
@@ -1102,6 +1107,26 @@ void VrPatch(std::string& h)
         "        }\n"
         "    }\n"
         "    return r;\n}\n");
+    // A vertex shader that hands its clip position on, scaled, for the pixel shader to find its place on the screen
+    // (soft particles reading the scene's depth: PGR4's tyre smoke) hands on the eye's, or it reads the wrong pixels.
+    if (const size_t pos = h.find("opos.xyzw = v.xyzw;"); pos != std::string::npos)
+    {
+        const size_t lineStart = h.rfind('\n', pos) + 1;
+        const std::string line = h.substr(lineStart, pos - lineStart);
+        const size_t r = line.find("v = max((r");
+        const size_t dot = r == std::string::npos ? r : line.find(".xyzw)", r);
+        if (dot != std::string::npos)
+        {
+            const std::string reg = line.substr(r + 9, dot - (r + 9)); // "r3"
+            const std::string from = "Mul9((" + reg + ".xyzw), (vc[", to = "Mul9(VrEyeClip(" + reg + ".xyzw), (vc[";
+            for (size_t at = pos; (at = h.find(from, at)) != std::string::npos; at += to.size())
+            {
+                const size_t end = h.find('\n', at);
+                if (h.find("o[", at) < end) // into an output
+                    h.replace(at, from.size(), to);
+            }
+        }
+    }
     Replace(h, "float4 main(VSOut input) : SV_Target0\n{\n", "float4 main(VSOut input) : SV_Target0\n{\n    gVrEye = input.vrEye;\n");
     Replace(h, "PSOut main(VSOut input)\n{\n", "PSOut main(VSOut input)\n{\n    gVrEye = input.vrEye;\n");
 }
