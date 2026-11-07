@@ -1086,7 +1086,7 @@ void VrPatch(std::string& h)
         "    const uint i = asuint(tbias[slot].y);\n"
         "    return gVrEye != 0u ? i >> 16 : i & 0xFFFFu;\n}\n"
         "float4 VrEyeClip(float4 q)\n{\n"
-        "    if ((vinfo.y & 256u) == 0u || abs(q.w - 1.0) <= 1e-4) return q;\n"
+        "    if ((vinfo.y & 256u) == 0u || (vinfo.y & 1024u) != 0u || abs(q.w - 1.0) <= 1e-4) return q;\n"
         "    const uint m = gVrEye * 4u;\n"
         "    return float4(dot(veye[m], q), dot(veye[m + 1u], q), dot(veye[m + 2u], q), dot(veye[m + 3u], q));\n}");
     Replace(h, "    uint index = asuint(tbias[slot].y);\n", "    uint index = NonUniformResourceIndex(VrTexture(slot));\n");
@@ -1099,9 +1099,9 @@ void VrPatch(std::string& h)
         "    if ((vinfo.y & 256u) != 0u)\n    {\n"
         "        const uint m = inst * 4u;\n"
         "        const float4 q = r.pos;\n"
-        "        if (!flat)\n"
+        "        if (!flat && (vinfo.y & 1024u) == 0u)\n"
         "            r.pos = float4(dot(veye[m], q), dot(veye[m + 1u], q), dot(veye[m + 2u], q), dot(veye[m + 3u], q));\n"
-        "        else if ((vinfo.y & 512u) != 0u && !(abs(ndc.x) >= 0.999 && abs(ndc.y) >= 0.999))\n        {\n"
+        "        else if ((vinfo.y & 512u) != 0u && ((vinfo.y & 2048u) != 0u || !(abs(ndc.x) >= 0.99 && abs(ndc.y) >= 0.99)))\n        {\n"
         "            r.vrClip = float4(ndc.x - vclip.x, vclip.y - ndc.x, ndc.y - vclip.z, vclip.w - ndc.y);\n"
         "            r.pos = float4(dot(vhud[m], q), dot(vhud[m + 1u], q), dot(vhud[m + 2u], q), dot(vhud[m + 3u], q));\n"
         "        }\n"

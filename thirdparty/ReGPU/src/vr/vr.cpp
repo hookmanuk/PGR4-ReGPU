@@ -495,6 +495,7 @@ void HudMatrix(const Eye& eye, float out[4][4])
     static const float down = getenv("REGPU_VR_HUD_DOWN") ? float(atof(getenv("REGPU_VR_HUD_DOWN"))) : 0.0f;
     const float height = width * 9.0f / 16.0f;
     // A point of the plane as rows over (x, y, z, 1).
+    // (x, y and w over the draw's clip position, so a HUD panel drawn with some perspective keeps it.)
     const float px[4] = { width / 2, 0, 0, -eye.position[0] };
     const float py[4] = { 0, height / 2, 0, -down - eye.position[1] };
     const float pz[4] = { 0, 0, 0, -dist - eye.position[2] };

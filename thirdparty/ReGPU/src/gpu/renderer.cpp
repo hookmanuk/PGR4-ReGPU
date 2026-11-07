@@ -255,7 +255,15 @@ float PassScale()
             std::min(float(kWidth) / float(PassWidth()), float(SurfaceRows()) / float(PassHeight())) };
     return memo.result;
 }
-bool WidePass() { return (gpureg::Get(0x2000 /* RB_SURFACE_INFO */) & 0x3FFF) == kWidth; }
+bool WidePass()
+{
+    const uint32_t surface = gpureg::Get(0x2000 /* RB_SURFACE_INFO */), pitch = surface & 0x3FFF;
+    if (pitch == kWidth)
+        return true;
+    // VR: a view of the main surface through another MSAA mode (a 4x view, pitch 640: the menus clear their
+    // backdrop by drawing through one) is the same surface, in both its layers and at its full scale.
+    return vr::Enabled() && pitch * MsaaAcross((surface >> 16) & 3) == kWidth;
+}
 // VR: the eye is not 16:9. The main view's passes (pitch 1280) fill it on both axes; every other pass (shadow
 // maps, reflection faces, the blur chain) scales uniformly by this, however large the eye is.
 float VrSmallScale()
@@ -9760,11 +9768,13 @@ void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
     memcpy(eye, t_eye, sizeof(t_eye));
     memcpy(hud, t_hud, sizeof(t_hud));
 }
-// The flat draws that go in the HUD's box (REGPU_VR_HUD_VS: vertex shader hashes, comma-separated; empty: all
-// flat draws that don't sample the frame). The rest stay where they are on each eye (post-processing).
-bool VrIsHudDraw(uint64_t vs, uint64_t)
+// The flat draws that go in the HUD's box: all but the game's screen filters, by vertex shader (REGPU_VR_SCREEN_VS, hashes
+// comma-separated), which stay where they are on each eye (post-processing). A HUD panel can sample the frame too (a blur
+// of the scene behind it), so sampling doesn't tell them apart.
+// REGPU_VR_HUD_VS: vertex shaders that are the HUD whatever their w (panels drawn with a little perspective).
+bool VrIsHudShader(uint64_t vs)
 {
-    static const std::vector<uint64_t> list = [] {
+    static const std::vector<uint64_t> hud = [] {
         std::vector<uint64_t> v;
         for (const char* p = getenv("REGPU_VR_HUD_VS"); p && *p;)
         {
@@ -9774,7 +9784,21 @@ bool VrIsHudDraw(uint64_t vs, uint64_t)
         }
         return v;
     }();
-    return list.empty() || std::find(list.begin(), list.end(), vs) != list.end();
+    return std::find(hud.begin(), hud.end(), vs) != hud.end();
+}
+bool VrIsHudDraw(uint64_t vs)
+{
+    static const std::vector<uint64_t> screen = [] {
+        std::vector<uint64_t> v;
+        for (const char* p = getenv("REGPU_VR_SCREEN_VS"); p && *p;)
+        {
+            char* end = nullptr;
+            v.push_back(strtoull(p, &end, 16));
+            p = *end ? end + 1 : end;
+        }
+        return v;
+    }();
+    return std::find(screen.begin(), screen.end(), vs) == screen.end();
 }
 
 void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
@@ -10667,9 +10691,20 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     bool vrHud = false;
     if (vrStereoDraw && WidePass())
     {
-        vrHud = VrIsHudDraw(C().vsHash, C().psHash) && !g_drawSamplesResolve;
+        // Rectangles given in screen space are the title's clears when they overwrite, but a HUD panel's
+        // dark background when they blend (PGR4's menus draw both with one shader, through a 4x view).
+        const bool screenRect = (gpureg::Get(PA_CL_VTE_CNTL) & 0x30F) == 0x300;
+        // Only on the surface the frame ends up on (EDRAM colour base 0): the game draws panel contents off screen, at
+        // another base, and its glass panels read them back by screen position. Moved to the box there, they were
+        // moved twice. REGPU_VR_HUD_BASE: another base.
+        static const uint32_t hudBase = getenv("REGPU_VR_HUD_BASE") ? uint32_t(strtoul(getenv("REGPU_VR_HUD_BASE"), nullptr, 16)) : 0u;
+        const bool frameSurface = (C().colorBase & 0xFFF) == hudBase, hudShader = VrIsHudShader(C().vsHash);
+        vrHud = frameSurface && VrIsHudDraw(C().vsHash) && (!screenRect || (gpureg::Get(RB_BLENDCONTROL0) & 0xFFFF) != 0x0001);
         VrDrawMatrices(vc->veye, vc->vhud);
-        vc->info[1] |= 256u | (vrHud ? 512u : 0u);
+        if (frameSurface || !hudShader)
+            // (A HUD draw reading a frame-sized image is the off-screen layer of panels coming onto the frame: it goes
+            // in the box whole, where a plain full-screen quad, a fade, stays over the whole view.)
+            vc->info[1] |= 256u | (vrHud ? 512u : 0u) | (hudShader ? 1024u : 0u) | (hudShader && g_drawSamplesResolve ? 2048u : 0u);
     }
 
     Section(5);

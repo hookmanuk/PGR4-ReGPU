@@ -83,6 +83,11 @@ void GpuStart()
     c.msaa = s.msaa;
     c.lowPerformance = s.lowPerformance;
     // VR: ReGPU's layer reads these at Start.
+    // (The final composite and the bloom chain's vertex shader: a screen filter on each eye, not a HUD element.)
+    if (!getenv("REGPU_VR_SCREEN_VS"))
+        _putenv_s("REGPU_VR_SCREEN_VS", "e0b5be1feb70ac93");
+    if (!getenv("REGPU_VR_HUD_VS"))
+        _putenv_s("REGPU_VR_HUD_VS", "380113a5f8092891,a6311cf11f1d88eb,da7f034395da2cd9"); // the HUD's and menus' 2D shaders
     if (s.vr && !getenv("REGPU_VR"))
         _putenv_s("REGPU_VR", "1");
     if (!s.vrEye.empty() && !getenv("REGPU_VR_EYE"))
