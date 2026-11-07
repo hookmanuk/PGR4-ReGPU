@@ -1137,6 +1137,13 @@ void VrPatch(std::string& h)
         if (dot != std::string::npos)
         {
             const std::string reg = line.substr(r + 9, dot - (r + 9)); // "r3"
+            // Or hands it on as it is: PGR4's car glass, which shows the resolved frame through itself. From the game's camera it
+            // sampled another part of the eye's image: a ghost of the view ahead on the windows, sliding as the head turned.
+            {
+                const std::string same = "v = max((" + reg + ".xyzw), (" + reg + ".xyzw)); o[", toSame = "v = VrEyeClip(" + reg + ".xyzw); o[";
+                for (size_t at = pos; (at = h.find(same, at)) != std::string::npos; at += toSame.size())
+                    h.replace(at, same.size(), toSame);
+            }
             const std::string from = "Mul9((" + reg + ".xyzw), (vc[", to = "Mul9(VrEyeClip(" + reg + ".xyzw), (vc[";
             for (size_t at = pos; (at = h.find(from, at)) != std::string::npos; at += to.size())
             {
