@@ -172,7 +172,11 @@ void SetGameWidescreen(bool on);
 // without a headset. VrCameraTurned: a game that turns its own camera by the head (so that it culls and picks
 // detail for where the player looks) says so here, for the view-projection whose w row has this forward axis: the
 // eyes are then worked out from what it already turned. `forward` is that row's x, y, z exactly as drawn.
+// VrActive: the headset is in use (false when asked for but no runtime answered).
+bool VrActive();
 bool VrHeadRotation(float rows[9]);
+// How far the eyes see from straight ahead, as tangents: the largest of either eye's left and right, and of up and down.
+bool VrEyeReach(float& across, float& down);
 void VrCameraTurned(const float forward[3], const float rows[9]);
 // Call when the game has stopped drawing (the window is closing): flushes the shader and pipeline caches.
 void SaveCaches();

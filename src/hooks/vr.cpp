@@ -1,9 +1,10 @@
 // VR's hooks into the game (ReGPU's vr layer draws the eyes; these keep what it needs from the game right).
 //
-// Field of view: the game culls against its own camera's frustum, so what a headset sees beyond the flat game's 90
-// degrees must be inside that frustum. Each camera's vertical field of view comes from sub_822C0638(camera), read
-// by sub_822C2410 when it builds the projection; the eyes are worked out from the projection the draws then use.
-// Settings: vr_fov (PGR4_VR_FOV), how much wider.
+// Field of view: the game culls against its own camera's frustum, so everything an eye can see must be inside it (road
+// sections below it were left out: black holes in the road near the car). The camera's frustum is made the shape
+// of the eyes' reach: sub_822C0638(camera) is its vertical field of view, camera+440 scales its aspect, both read by
+// sub_822C2410 when it builds the projection; the eyes are worked out from the projection the draws then use, which
+// also takes out the game's zoom with speed. Settings: vr_fov (PGR4_VR_FOV), the margin past the eyes.
 //
 // Screen shake: the game's own named settings (at their fixed addresses in this executable, the value at +32).
 // Camera.Shake.Enable gates the speed shake in sub_827DD588, Camera.PassingShake.Enable the shake as a car passes
@@ -113,12 +114,29 @@ PPC_FUNC(sub_822C0638)
     const Settings& settings = GetSettings();
     if (!regpu::VrActive())
         return;
-    static std::mutex mutex;
-    static std::set<std::pair<uint32_t, int>> seen;
+    float across, down;
+    if (regpu::VrEyeReach(across, down) && ctx.f1.f64 > 0.2 && ctx.f1.f64 < 2.2)
+        ctx.f1.f64 = 2.0 * std::atan(double(down) * double(settings.vrFov));
+}
+
+PPC_FUNC_IMPL(__imp__sub_822C2410);
+
+// sub_822C2410(camera, out): the camera's projection, with the aspect (camera+8 / camera+12) x camera+440.
+PPC_FUNC(sub_822C2410)
+{
+    float across, down;
+    const uint32_t camera = ctx.r3.u32;
+    const int32_t w = int32_t(LoadBE32(camera + 8)), h = int32_t(LoadBE32(camera + 12));
+    if (!regpu::VrEyeReach(across, down) || w <= 0 || h <= 0)
     {
-        std::lock_guard lock(mutex);
-        if (seen.size() < 64 && seen.insert({ camera, int(ctx.f1.f64 * 1000) }).second)
-            Log("vr: camera %08X field of view %.4f (viewport index %u)", camera, ctx.f1.f64, LoadBE32(camera + 32));
+        __imp__sub_822C2410(ctx, base);
+        return;
     }
-    ctx.f1.f64 = std::min(ctx.f1.f64 * double(settings.vrFov), 2.8);
+    const uint32_t saved = LoadBE32(camera + 440);
+    const float scale = (across / down) * float(h) / float(w);
+    uint32_t bits;
+    memcpy(&bits, &scale, 4);
+    StoreBE32(camera + 440, bits);
+    __imp__sub_822C2410(ctx, base);
+    StoreBE32(camera + 440, saved);
 }

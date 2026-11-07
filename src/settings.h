@@ -22,7 +22,7 @@ struct Settings
     bool hideShaderOverlay = true;       // no shader compiler box in the corner (REGPU_NO_OVERLAY); on by default
     bool vr = false;                     // the headset (OpenXR), through ReGPU's VR layer
     std::string vrEye;                   // the eye size, "WxH" (empty: what the headset recommends)
-    float vrFov = 1.4f;                  // how much wider the game's camera sees in VR (what it culls against)
+    float vrFov = 1.05f;                 // the game's camera sees this much past the eyes in VR (what it culls against)
     int screenShake = -1;                // the camera's speed and passing shake: 0 off, 1 on; -1 off in VR, on flat
     // The 0.1.2 renderer threading, each -1 auto (on), 0 off, 1 on (see regpu_host.cpp):
     // draw_workers, early_fences, async_splits in settings.ini.

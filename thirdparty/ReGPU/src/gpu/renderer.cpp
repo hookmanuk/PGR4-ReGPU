@@ -9685,7 +9685,7 @@ void VrDrawMatrices(float eye[2][4][4], float hud[2][4][4])
     thread_local float t_eye[2][4][4], t_hud[2][4][4];
     // (A projection alone, with no view in it, is a 2D draw's: its positions come out flat.)
     const bool noView = rows[0][1] == 0 && rows[0][2] == 0 && rows[1][0] == 0 && rows[1][2] == 0 && rows[3][0] == 0 && rows[3][1] == 0;
-    if (!noView && vr::ProjectionFromViewProjection(rows, p) && p.sy / p.sx > 1.6f && p.sy / p.sx < 1.95f && std::fabs(p.k - 1.0f) < 0.01f)
+    if (!noView && vr::ProjectionFromViewProjection(rows, p) && p.sy / p.sx > 0.3f && p.sy / p.sx < 3.0f && std::fabs(p.k - 1.0f) < 0.01f)
     {
         std::shared_lock read(g_vrProjectionMutex);
         const bool same = memcmp(&p, &g_vrProjection, sizeof(p)) == 0;
@@ -12328,6 +12328,20 @@ void regpu::SetGameWidescreen(bool on) { g_gameWidescreen.store(on, std::memory_
 void RendererVrCamera(float rows[4][4]) { memcpy(rows, g_vrLastCamera, sizeof(g_vrLastCamera)); }
 
 bool regpu::VrActive() { return vr::Enabled(); }
+
+bool regpu::VrEyeReach(float& across, float& down)
+{
+    if (!vr::Enabled())
+        return false;
+    const vr::Views& v = vr::CurrentViews();
+    across = down = 0;
+    for (const vr::Eye& e : v.eye)
+    {
+        across = std::max({ across, std::fabs(e.tanLeft), std::fabs(e.tanRight) });
+        down = std::max({ down, std::fabs(e.tanUp), std::fabs(e.tanDown) });
+    }
+    return across > 0 && down > 0;
+}
 
 bool regpu::VrHeadRotation(float rows[9]) { return vr::Enabled() && vr::HeadRotation(rows); }
 
