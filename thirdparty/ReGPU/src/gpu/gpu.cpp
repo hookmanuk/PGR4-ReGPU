@@ -29,6 +29,7 @@ using Clock = std::chrono::steady_clock;
 #include "gpu/regs.h"
 #include "render/presenter.h"
 #include "gpu/renderer.h"
+#include "gpu/thread_priority.h"
 #include "precise_sleep.h"
 
 extern HANDLE g_profiledWorker; // renderer.cpp
@@ -1486,6 +1487,7 @@ namespace
 void CommandProcessorLoop(PPCContext& ctx)
 {
     t_cpContext = &ctx;
+    RenderThreadPriority("command processor");
     work::g_enabled = getenv("REGPU_DRAW_THREAD") != nullptr;
     if (work::g_enabled)
     {

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <filesystem>
 #include <thread>
 
@@ -42,6 +43,30 @@ int main(int argc, char** argv)
     StartThreadProfiler();
     void StartSpikeRecorder();
     StartSpikeRecorder();
+    // REGPU_PERF: what the process's timed waits really get (Windows 11 drops a background window's 1 ms resolution).
+    if (getenv("REGPU_PERF"))
+    {
+        std::thread([] {
+            SetThreadDescription(GetCurrentThread(), L"timer probe");
+            for (;;)
+            {
+                Sleep(10000);
+                LARGE_INTEGER f, a, b;
+                QueryPerformanceFrequency(&f);
+                double sum = 0, worst = 0;
+                for (int i = 0; i < 20; i++)
+                {
+                    QueryPerformanceCounter(&a);
+                    Sleep(1);
+                    QueryPerformanceCounter(&b);
+                    const double ms = double(b.QuadPart - a.QuadPart) * 1000.0 / double(f.QuadPart);
+                    sum += ms;
+                    worst = std::max(worst, ms);
+                }
+                Log("timer: Sleep(1) takes %.2f ms (worst %.2f)", sum / 20, worst);
+            }
+        }).detach();
+    }
     auto main = CreateGuestThread(g_title.entryPoint, 0, 0, g_title.stackSize, false, "main");
     char watchdogMs[16] = {};
     const DWORD watchdog = GetEnvironmentVariableA("PGR4_WATCHDOG", watchdogMs, 16) ? (atoi(watchdogMs) > 1 ? std::max(50, atoi(watchdogMs)) : 3000) : INFINITE;

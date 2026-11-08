@@ -1,6 +1,9 @@
 // OpenXR on ReGPU's D3D12 device (vr.h). Functions come through xrGetInstanceProcAddr from the loader DLL
 // beside the executable, so nothing links against it.
+#include "live_switch.h"
+#include "precise_sleep.h"
 #include "vr/vr.h"
+#include "gpu/thread_priority.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -409,6 +412,7 @@ void EndFrame()
 void FrameLoop()
 {
     SetThreadDescription(GetCurrentThread(), L"vr frames");
+    RenderThreadPriority("vr frames");
     for (;;)
     {
         PollEvents();
@@ -446,6 +450,9 @@ void FrameLoop()
         }
         if (static XrDuration last = 0; last != g_displayPeriod)
         {
+            static const bool trace = getenv("REGPU_VR_TRACE") != nullptr;
+            if (trace && last)
+                Log("vr: display period %.2f -> %.2f ms", double(last) * 1e-6, double(g_displayPeriod) * 1e-6);
             last = g_displayPeriod;
             g_periodChanges++;
         }
@@ -507,6 +514,39 @@ void FrameLoop()
             if (lastEnd && tEnd - lastEnd > 14.0)
                 Log("vr late: %.1f ms since the last end | xrWait %.1f | from the token: title in swap %.1f, out %.1f, published %.1f, got it %.1f, finished %.1f, ended %.1f",
                     tEnd - lastEnd, tToken - tLoopStart, g_tSwapIn.load() - tToken, g_tSwapOut.load() - tToken, g_tPublish.load() - tToken, g_tGotNewest.load() - tToken, tFinished - tToken, tEnd - tToken);
+            // Every frame's stages from the token, 300 frames a line (p50/p99/max), and the late ones (over 14 ms) by what
+            // held them: the title reaching its swap after the token, the command processor, the GPU, the runtime.
+            {
+                struct Stages { std::vector<float> len, swapIn, published, finished, ended; int game = 0, cp = 0, gpu = 0, runtime = 0, late = 0; };
+                static Stages st;
+                const double swapIn = g_tSwapIn.load() - tToken, published = g_tPublish.load() - tToken, finished = tFinished - tToken, ended = tEnd - tToken;
+                st.len.push_back(float(lastEnd ? tEnd - lastEnd : 0)), st.swapIn.push_back(float(swapIn)), st.published.push_back(float(published));
+                st.finished.push_back(float(finished)), st.ended.push_back(float(ended));
+                if (lastEnd && tEnd - lastEnd > 14.0)
+                {
+                    st.late++;
+                    if (swapIn > 0.5)
+                        st.game++;
+                    else if (published > 5.0)
+                        st.cp++;
+                    else if (finished - std::max(published, 0.0) > 6.0)
+                        st.gpu++;
+                    else
+                        st.runtime++;
+                }
+                if (st.len.size() >= 300)
+                {
+                    const auto q = [](std::vector<float>& v, char* out, size_t n) {
+                        std::sort(v.begin(), v.end());
+                        snprintf(out, n, "%.1f/%.1f/%.1f", v[v.size() / 2], v[v.size() * 99 / 100], v.back());
+                    };
+                    char a[40], b[40], c[40], d[40], e[40];
+                    q(st.len, a, sizeof(a)), q(st.swapIn, b, sizeof(b)), q(st.published, c, sizeof(c)), q(st.finished, d, sizeof(d)), q(st.ended, e, sizeof(e));
+                    Log("vr stages: 300 frames, p50/p99/max ms: length %s | from the token: title in swap %s, published %s, GPU finished %s, ended %s | late %d: title %d, command processor %d, GPU %d, runtime %d",
+                        a, b, c, d, e, st.late, st.game, st.cp, st.gpu, st.runtime);
+                    st = {};
+                }
+            }
             lastEnd = tEnd;
             static auto last = LoopTimes::Clock::now();
             static std::string line;

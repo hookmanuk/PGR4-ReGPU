@@ -11,6 +11,8 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+
+#include "gpu/thread_priority.h"
 #include <cstdlib>
 #include <memory>
 #include <thread>
@@ -238,6 +240,7 @@ private:
     void Worker()
     {
         SetThreadDescription(GetCurrentThread(), L"command list replay");
+        RenderThreadPriority("command list replay");
         for (;;)
         {
             RecordBytes chunk;

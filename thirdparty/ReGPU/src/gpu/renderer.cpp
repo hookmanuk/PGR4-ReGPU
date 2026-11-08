@@ -39,6 +39,8 @@
 #include "gpu/dlss.h"
 #include "gpu/fsr3.h"
 #include "gpu/recorded_list.h"
+#include "gpu/thread_states.h"
+#include "gpu/thread_priority.h"
 #include "fsr1_cs.h"
 #include <DirectXPackedVector.h>
 #include "live_switch.h"
@@ -2835,6 +2837,8 @@ void BeginFrameIfNeeded()
             BeginTemporalFrame();
     }
     vr::SnapshotViews();
+    if (perf)
+        ThreadStatesStart();
     PassMark("frame start %u%u", 0, 0);
     if (perf && g_timestamps)
     {
@@ -9296,6 +9300,7 @@ namespace
 void WorkerMain()
 {
     SetThreadDescription(GetCurrentThread(), L"gpu draw piece worker");
+    RenderThreadPriority("draw worker");
     if (!g_profiledWorker)
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_profiledWorker, 0, FALSE, DUPLICATE_SAME_ACCESS);
     DrawContext ctx;
@@ -11730,12 +11735,26 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     {
         ds.pso = pso;
         const auto t0 = g_perfTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        ULONG64 cycles0 = 0;
+        const DWORD cpu0 = g_perfTiming ? (QueryThreadCycleTime(GetCurrentThread(), &cycles0), GetCurrentProcessorNumber()) : 0;
+        if (g_perfTiming)
+            StallWatchBegin("SetPipelineState");
         C().list->SetPipelineState(pso);
+        if (g_perfTiming)
+            StallWatchEnd();
         if (g_perfTiming)
         {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             if (ms > 1.0)
-                Log("perf: SetPipelineState took %.1f ms (vs %016llx ps %016llx)", ms, (unsigned long long)C().vsHash, (unsigned long long)C().psHash);
+            {
+                // (Cycles the thread ran for against the wall time: a stall with few cycles is the thread off its core.)
+                ULONG64 cycles1 = 0;
+                QueryThreadCycleTime(GetCurrentThread(), &cycles1);
+                Log("perf: SetPipelineState took %.1f ms (vs %016llx ps %016llx), ran %.1f M cycles, cpu %u -> %u", ms, (unsigned long long)C().vsHash, (unsigned long long)C().psHash,
+                    double(cycles1 - cycles0) * 1e-6, cpu0, GetCurrentProcessorNumber());
+                ThreadStatesDump(GetCurrentThreadId(), ms + 1.0);
+                CpuAccountDump(cpu0, ms + 1.0);
+            }
         }
     }
     if (Unstable::On())
@@ -12059,12 +12078,25 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             g_occlusionCurrent.main.push_back(g_occlusionIndex);
             C().list->BeginQuery(g_occlusionHeap.Get(), D3D12_QUERY_TYPE_OCCLUSION, g_occlusionIndex);
         }
+        ULONG64 cycles0 = 0;
+        const DWORD cpu0 = g_perfTiming ? (QueryThreadCycleTime(GetCurrentThread(), &cycles0), GetCurrentProcessorNumber()) : 0;
+        if (g_perfTiming)
+            StallWatchBegin("DrawInstanced");
         issue();
+        if (g_perfTiming)
+            StallWatchEnd();
         if (g_perfTiming)
         {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             if (ms > 1.0)
-                Log("perf: DrawInstanced took %.1f ms (vs %016llx ps %016llx)", ms, (unsigned long long)C().vsHash, (unsigned long long)C().psHash);
+            {
+                ULONG64 cycles1 = 0;
+                QueryThreadCycleTime(GetCurrentThread(), &cycles1);
+                Log("perf: DrawInstanced took %.1f ms (vs %016llx ps %016llx), ran %.1f M cycles, cpu %u -> %u", ms, (unsigned long long)C().vsHash, (unsigned long long)C().psHash,
+                    double(cycles1 - cycles0) * 1e-6, cpu0, GetCurrentProcessorNumber());
+                ThreadStatesDump(GetCurrentThreadId(), ms + 1.0);
+                CpuAccountDump(cpu0, ms + 1.0);
+            }
         }
     }
     Section(6);
