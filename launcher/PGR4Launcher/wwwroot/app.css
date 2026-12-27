@@ -75,7 +75,6 @@ button:disabled { opacity: .45; cursor: default; }
 .tabs button { background: transparent; color: var(--muted); padding: 8px 22px; font-weight: 600; position: relative; }
 .tabs button:hover { color: var(--text); }
 .tabs button.on { background: #262b35; color: var(--text); }
-.dot-badge { position: absolute; top: 6px; right: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-2); box-shadow: 0 0 0 2px var(--panel); }
 .chips { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-start; flex-wrap: nowrap; }
 .chip { font-size: 12px; padding: 4px 10px; border-radius: 99px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .chip .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
@@ -90,8 +89,6 @@ button:disabled { opacity: .45; cursor: default; }
 .stack { display: flex; flex-direction: column; gap: 18px; min-height: 0; }
 #pfp { flex: 0 0 auto; }
 #pfp .toggle-row select { margin-left: auto; }
-.grid-updates { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.8fr); }
-.grid-report { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
 /* a panel kept whole when its column runs short (the others scroll inside): Settings' Rogue Mode */
 .panel.whole { flex-shrink: 0; }
@@ -117,7 +114,6 @@ option { background: var(--panel-2); color: var(--text); }
 select:hover, input:hover, textarea:hover { border-color: #333947; }
 select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 textarea { resize: vertical; min-height: 120px; }
-.log-preview { margin: 0; padding: 10px; max-height: 360px; overflow: auto; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; font: 11.5px/1.45 Consolas, monospace; color: #b9bdc7; white-space: pre-wrap; word-break: break-all; user-select: text; }
 .segmented { display: grid; grid-template-columns: 1fr 1fr; background: var(--panel-2); border-radius: 8px; padding: 3px; }
 .segmented button { background: transparent; padding: 7px; color: var(--muted); }
 .segmented button.on { background: #2b303b; color: var(--text); }

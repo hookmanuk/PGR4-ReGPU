@@ -1,4 +1,4 @@
-# Stages the installer payload from the current build and compiles dist\PGR4-Setup-<version>.exe.
+# Stages the installer payload from the current build and compiles dist\PGR4-VR-Setup-<version>.exe.
 param([string]$Version = "0.1.0")
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -13,6 +13,8 @@ Copy-Item "$root\NOTICE-wheel.md" "$payload\licenses\NOTICE-wheel.md"
 Copy-Item "$root\thirdparty\ReGPU\LICENSE" "$payload\licenses\ReGPU-LICENSE.txt"
 Copy-Item "$root\thirdparty\ReXenon\LICENSE.md" "$payload\licenses\ReXenon-LICENSE.md"
 Copy-Item "$root\thirdparty\sdl3\LICENSE.txt" "$payload\licenses\SDL3-LICENSE.txt"
+# (the OpenXR loader, openxr_loader.dll: Apache 2.0)
+Copy-Item "$root\thirdparty\ReGPU\thirdparty\openxr\LICENSE.txt" "$payload\licenses\OpenXR-LICENSE.txt"
 
 # The port: pgr4.exe and the DLLs beside it (not the test builds, symbols or build files)
 Copy-Item "$root\build\rel\pgr4.exe", "$root\build\rel\*.dll" "$payload\build\rel" -Force
@@ -30,15 +32,4 @@ Copy-Item "$root\out\pyembed\py\*" "$payload\py" -Recurse -Force
 $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
 & $iscc "/DAppVersion=$Version" (Join-Path $PSScriptRoot "pgr4.iss")
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
-Write-Host "Built: $PSScriptRoot\dist\PGR4-Setup-$Version.exe"
-
-# The patch zip the launcher's Updates tab installs: the same files, without SDL3.dll. The 0.1.6-0.1.8 launchers
-# hold it open (Controls tab) and their updater stops with "access denied" on a file in use; it never changes anyway.
-$stage = Join-Path $env:TEMP "pgr4patch"
-Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
-New-Item -ItemType Directory $stage | Out-Null
-Copy-Item "$payload\build", "$payload\launcher", "$payload\licenses", "$payload\scripts\version.txt" $stage -Recurse
-Remove-Item "$stage\build\rel\SDL3.dll"
-tar -a -cf "$PSScriptRoot\dist\PGR4-$Version-patch.zip" -C $stage build launcher licenses version.txt
-if ($LASTEXITCODE -ne 0) { throw "tar failed with $LASTEXITCODE" }
-Write-Host "Built: $PSScriptRoot\dist\PGR4-$Version-patch.zip"
+Write-Host "Built: $PSScriptRoot\dist\PGR4-VR-Setup-$Version.exe"

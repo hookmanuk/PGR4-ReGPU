@@ -86,6 +86,8 @@ void GpuStart()
     // (The final composite and the bloom chain's vertex shader: a screen filter on each eye, not a HUD element.)
     if (!getenv("REGPU_VR_SCREEN_VS"))
         _putenv_s("REGPU_VR_SCREEN_VS", "e0b5be1feb70ac93");
+    if (s.lensMask && !getenv("REGPU_VR_LENS_MASK"))
+        _putenv_s("REGPU_VR_LENS_MASK", "1");
     if (s.screenShake > 0 && !getenv("REGPU_VR_NO_SEAT_LOCK"))
         _putenv_s("REGPU_VR_NO_SEAT_LOCK", "1"); // asked for the shake: the in-car view keeps the game's motion too
     if (!getenv("REGPU_VR_CLEAR_VS"))
@@ -103,6 +105,10 @@ void GpuStart()
         _putenv_s("REGPU_VR", "1");
     if (!s.vrEye.empty() && !getenv("REGPU_VR_EYE"))
         _putenv_s("REGPU_VR_EYE", s.vrEye.c_str());
+    if (!getenv("REGPU_VR_HUD_CAR_DIST"))
+        _putenv_s("REGPU_VR_HUD_CAR_DIST", std::to_string(s.hudDistance).c_str());
+    if (!getenv("REGPU_VR_HUD_SCALE"))
+        _putenv_s("REGPU_VR_HUD_SCALE", std::to_string(s.hudScale).c_str());
     if (s.vrScale != 100 && !getenv("REGPU_VR_SCALE"))
         _putenv_s("REGPU_VR_SCALE", std::to_string(s.vrScale).c_str());
     // The game's Present waits for the GPU to finish an earlier frame, and the GPU waited for each batch of

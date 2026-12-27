@@ -1,4 +1,4 @@
-; PGR4 installer (Inno Setup 6). Built by build-installer.ps1 into dist\PGR4-Setup-<version>.exe.
+; PGR4 installer (Inno Setup 6). Built by build-installer.ps1 into dist\PGR4-VR-Setup-<version>.exe.
 ;
 ; What it does:
 ;  - asks for your own Project Gotham Racing 4 disc image (.iso) and its title update (TU #2), and checks
@@ -8,24 +8,25 @@
 ;    Documents\pgr4\update, and installs the DLC into Documents\pgr4\dlc (per user, no admin rights)
 ;  - the bundled Python (installer payload) does the disc, title update and DLC work; nothing needs installing
 
-#define AppName "Project Gotham Racing 4 ReGPU"
+; The VR version: its own name, folder and AppId, so it installs beside the original port, not over it. Both use Documents\pgr4.
+#define AppName "Project Gotham Racing 4 VR"
 #ifndef AppVersion
   #define AppVersion "0.1.0"
 #endif
 #define Payload "payload"
 
 [Setup]
-AppId={{5E0C7A2B-91D4-4F6E-B3A8-2C7D9E14F053}
+AppId={{B1F3D6A4-7C52-4E0B-9A67-54D0E8C31F92}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-AppPublisher=zer0ducksgiven
-DefaultDirName={localappdata}\PGR4
+AppPublisher=hookmanuk
+DefaultDirName={localappdata}\PGR4-VR
 DisableProgramGroupPage=yes
 DisableDirPage=no
 PrivilegesRequired=lowest
 OutputDir=dist
-OutputBaseFilename=PGR4-Setup-{#AppVersion}
+OutputBaseFilename=PGR4-VR-Setup-{#AppVersion}
 SetupIconFile=..\assets\pgr4.ico
 Compression=lzma2
 SolidCompression=yes
@@ -35,7 +36,7 @@ UninstallDisplayIcon={app}\launcher\PGR4Launcher.exe
 CloseApplications=yes
 
 [Messages]
-WelcomeLabel2=This will install {#AppName} {#AppVersion}, a native PC port of Project Gotham Racing 4.%n%nYou need your own copy of the Project Gotham Racing 4 disc image (.iso) and its title update. Nothing from the game is included in this installer.%n%nPlease close Project Gotham Racing 4 before continuing.
+WelcomeLabel2=This will install {#AppName} {#AppVersion}, the PC port of Project Gotham Racing 4 for VR headsets (OpenXR, for example through SteamVR).%n%nYou need your own copy of the Project Gotham Racing 4 disc image (.iso) and its title update. Nothing from the game is included in this installer.%n%nPlease close Project Gotham Racing 4 before continuing.
 
 [Tasks]
 Name: "desktop"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"

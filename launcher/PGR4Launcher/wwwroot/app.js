@@ -3,8 +3,6 @@
 
 const $ = (id) => document.getElementById(id)
 let state = null
-let update = null
-let customFps = false // "Custom…" picked in the Max FPS list
 let nextId = 1
 const pending = new Map()
 
@@ -13,7 +11,6 @@ const pending = new Map()
 // (host: wwwroot/host.js, the window's message channel)
 if (host) host.addEventListener("message", (e) => {
   const m = e.data
-  if (m.event === "progress") return onProgress(m.data)
   const p = pending.get(m.id)
   if (!p) return
   pending.delete(m.id)
@@ -129,7 +126,7 @@ $("tabs").onclick = (e) => {
   const b = e.target.closest("button")
   if (!b) return
   for (const t of $("tabs").children) t.classList.toggle("on", t === b)
-  for (const p of ["play", "graphics", "profiles", "controls", "photos", "settings", "report", "updates"]) $("page-" + p).hidden = p !== b.dataset.tab
+  for (const p of ["play", "graphics", "profiles", "controls", "photos", "settings"]) $("page-" + p).hidden = p !== b.dataset.tab
   // The Controls tab streams live input only while it's shown.
   call("controls.active", b.dataset.tab === "controls").catch(() => {})
   // Leaving Controls: it may have changed the wheel settings, which this page saves with the rest.
@@ -137,7 +134,6 @@ $("tabs").onclick = (e) => {
   $("tabs").dataset.shown = b.dataset.tab
   if (b.dataset.tab === "photos") loadPhotos()
   else if (b.dataset.tab === "profiles") loadProfiles()
-  else if (b.dataset.tab === "report") loadReport()
   else if (b.dataset.tab !== "controls" && (b.dataset.tab !== "play" || left === "controls")) refresh()
 }
 
@@ -169,34 +165,35 @@ function render() {
   chip(s.checks.running ? "warn" : "ok", s.checks.running ? "Game running" : "Not running")
 
   // play and graphics pages
-  fill($("resolution"), o.resolutions.map((r) => ({ value: r, name: r.replace("x", " × ") })), set.resolution)
-  const custom = customFps || !o.fps.includes(set.maxFps)
-  fill($("maxFps"), [...o.fps.map((f) => ({ value: f, name: f + " fps" })), { value: "custom", name: "Custom…" }], custom ? "custom" : set.maxFps)
-  $("customFpsField").hidden = !custom
-  if (document.activeElement !== $("customFps")) $("customFps").value = set.maxFps
   fill($("msaa"), o.msaa, set.msaa)
   fill($("anisotropy"), o.anisotropy, set.anisotropy)
-  fill($("renderScale"), o.renderScale, set.renderScale)
-  fill($("sharpening"), o.sharpening, set.sharpening)
   fill($("language"), o.languages.map((l) => ({ value: l.id, name: l.name })), set.language)
   $("lang-note").textContent = o.missingLanguages.length
     ? `Your disc also has ${o.missingLanguages.join(", ")} text. Those can't be picked yet.` : ""
-  for (const b of $("display").children) b.classList.toggle("on", (b.dataset.full === "1") === set.fullscreen)
-  for (const k of ["vsync", "skipIntro", "lowPerformance", "threadPinning", "hideShaderOverlay", "vr", "screenShake", "motionBlur"]) $(k).classList.toggle("on", !!set[k])
+  for (const k of ["skipIntro", "lowPerformance", "threadPinning", "vr", "lensMask", "roadBumps", "motionBlur"]) $(k).classList.toggle("on", !!set[k])
   $("vrScaleRow").hidden = !set.vr
   $("vrScaleRow").style.display = set.vr ? "" : "none"
   $("vrScale").value = set.vrScale
   showVrScale(set.vrScale)
+  $("hudScaleRow").hidden = !set.vr
+  $("hudScaleRow").style.display = set.vr ? "" : "none"
+  $("hudScale").value = set.hudScale
+  showHudScale(set.hudScale)
+  $("hudDistanceRow").hidden = !set.vr
+  $("hudDistanceRow").style.display = set.vr ? "" : "none"
+  $("hudDistance").value = set.hudDistance
+  showHudDistance(set.hudDistance)
 
   const lang = o.languages.find((l) => l.id === set.language)
   $("summary").innerHTML = ""
   const line = (label, value) => { const d = el("div"); d.append(label + ": "); d.append(el("b", "", value)); $("summary").append(d) }
   line("Profile", set.profile || "Player")
-  line("Display", `${set.resolution.replace("x", " × ")}, ${set.fullscreen ? "fullscreen" : "windowed"}`)
-  line("Frame rate", `${set.maxFps} fps cap, VSync ${set.vsync ? "on" : "off"}`)
+  line("VR", set.vr ? "on" : "off")
+  if (set.vr) {
+    line("VR resolution", set.vrScale + "%")
+    line("HUD", `${set.hudScale}%, ${set.hudDistance} cm away`)
+  }
   line("Anti-aliasing", (o.msaa.find((m) => m.value === set.msaa) || { name: "Off" }).name)
-  const scale = o.renderScale.find((r) => r.value === set.renderScale)
-  line("Upscaling", "Off")
   line("Language", lang ? lang.name : "English")
   line("Intro", set.skipIntro ? "skipped" : "plays")
 
@@ -243,51 +240,6 @@ function render() {
   for (const [k, v] of [["Install", s.paths.root], ["User data", s.paths.user]]) f.append(el("div", "k", k), el("div", "v", v))
 }
 
-function renderUpdate() {
-  const u = update
-  $("v-installed").textContent = (u && u.installed) || (state && state.version) || "-"
-  $("v-latest").textContent = (u && u.latest) || "-"
-  $("update-badge").hidden = !(u && u.available)
-  const us = $("update-state")
-  if (!u || !u.latest) { us.textContent = ""; us.className = "update-state" }
-  else if (u.available) { us.textContent = `Version ${u.latest} is available.`; us.className = "update-state new" }
-  else { us.textContent = "You're on the latest version."; us.className = "update-state ok" }
-  $("update-apply").disabled = !(u && u.available && u.hasPatch) || (state && state.checks.running)
-  $("update-apply").textContent = u && u.patchBytes ? `Download & install (${size(u.patchBytes)})` : "Download & install"
-  $("notes-title").textContent = u && u.name ? u.name : "Release notes"
-  const n = $("notes")
-  n.replaceChildren()
-  if (u && u.notes) n.append(...markdown(u.notes))
-  else if (u) n.append(el("div", "empty", "No notes for this release."))
-}
-
-// A small Markdown subset (what the release notes use): headings, bullet lists, **bold**, `code`, paragraphs.
-function markdown(text) {
-  const out = []
-  let list = null
-  const inline = (s, into) => {
-    for (const part of s.split(/(\*\*[^*]+\*\*|`[^`]+`)/)) {
-      if (part.startsWith("**") && part.endsWith("**")) into.append(el("b", "", part.slice(2, -2)))
-      else if (part.startsWith("`") && part.endsWith("`")) into.append(el("code", "", part.slice(1, -1)))
-      else if (part) into.append(part.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1"))
-    }
-    return into
-  }
-  for (const raw of text.replace(/\r/g, "").split("\n")) {
-    const line = raw.trim()
-    if (/^[-*] /.test(line)) {
-      if (!list) { list = el("ul"); out.push(list) }
-      list.append(inline(line.slice(2), el("li")))
-      continue
-    }
-    list = null
-    if (!line || line.startsWith("🤖")) continue
-    const h = line.match(/^#+\s*(.*)$/)
-    out.push(h ? inline(h[1], el("h3")) : inline(line, el("p")))
-  }
-  return out
-}
-
 // ---- settings changes
 
 function current() {
@@ -299,16 +251,6 @@ function change(patch) {
   render()
   clearTimeout(saveTimer)
   saveTimer = setTimeout(() => guarded(async () => { state = await call("save", state.settings); render() }), 250)
-}
-$("resolution").onchange = (e) => change({ resolution: e.target.value })
-$("maxFps").onchange = (e) => {
-  customFps = e.target.value === "custom"
-  if (customFps) { render(); $("customFps").focus() } else change({ maxFps: +e.target.value })
-}
-$("customFps").onchange = (e) => {
-  const f = Math.min(360, Math.max(30, Math.round(+e.target.value) || 60))
-  e.target.value = f
-  change({ maxFps: f })
 }
 $("msaa").onchange = (e) => change({ msaa: +e.target.value })
 // The eye size the game will use (vr.cpp Preinit does the same sum), from the headset's size as the game last found it.
@@ -322,14 +264,17 @@ function showVrScale(v) {
   const w = side(h.width, h.maxWidth), t = side(h.height, h.maxHeight)
   $("vrScaleText").textContent = `${v}%: ${w} \u00d7 ${t} per eye (${(w * t / 1e6).toFixed(1)} million pixels)`
 }
+function showHudScale(v) { $("hudScaleText").textContent = `${v}%: map, speed and position in the race` }
+$("hudScale").oninput = (e) => showHudScale(+e.target.value)
+$("hudScale").onchange = (e) => change({ hudScale: +e.target.value })
+function showHudDistance(v) { $("hudDistanceText").textContent = v < 100 ? `${v} cm in front of you` : `${(v / 100).toFixed(1)} m in front of you` }
+$("hudDistance").oninput = (e) => showHudDistance(+e.target.value)
+$("hudDistance").onchange = (e) => change({ hudDistance: +e.target.value })
 $("vrScale").oninput = (e) => showVrScale(+e.target.value)
 $("vrScale").onchange = (e) => change({ vrScale: +e.target.value })
 $("anisotropy").onchange = (e) => change({ anisotropy: +e.target.value })
-$("renderScale").onchange = (e) => change({ renderScale: +e.target.value })
-$("sharpening").onchange = (e) => change({ sharpening: +e.target.value })
 $("language").onchange = (e) => change({ language: +e.target.value })
-$("display").onclick = (e) => { const b = e.target.closest("button"); if (b) change({ fullscreen: b.dataset.full === "1" }) }
-for (const k of ["vsync", "skipIntro", "lowPerformance", "threadPinning", "hideShaderOverlay", "vr", "screenShake", "motionBlur"]) $(k).onclick = () => change({ [k]: !state.settings[k] })
+for (const k of ["skipIntro", "lowPerformance", "threadPinning", "vr", "lensMask", "roadBumps", "motionBlur"]) $(k).onclick = () => change({ [k]: !state.settings[k] })
 
 // ---- actions
 
@@ -371,46 +316,6 @@ async function addPackages(cmd, what) {
 }
 $("dlc-add").onclick = () => guarded(() => addPackages("dlc.add", "package"))
 for (const b of document.querySelectorAll("[data-open]")) b.onclick = () => guarded(() => call("open", b.dataset.open))
-
-async function checkUpdates(quiet) {
-  try {
-    update = await call("update.check")
-    renderUpdate()
-  } catch (e) {
-    if (!quiet) toast("Couldn't reach GitHub: " + e.message)
-    $("notes").replaceChildren(el("div", "empty", "Couldn't reach GitHub. Check your connection and try again."))
-  }
-}
-$("update-check").onclick = () => checkUpdates(false)
-$("update-page").onclick = () => guarded(() => call("url", (update && update.page) || "https://github.com/zer0ducksgiven/PGR4-ReGPU/releases"))
-$("update-apply").onclick = () => guarded(async () => {
-  if (!await confirmBox(`Install ${update.latest}?`, "The patch is downloaded from GitHub and installed over this install. Saves and settings are kept. The first start afterwards may rebuild the shader cache.", "Install")) return
-  $("update-apply").disabled = true
-  $("update-check").disabled = true
-  $("progress").classList.add("on")
-  $("update-status").className = "status"
-  try {
-    const r = await call("update.apply")
-    update = r.update
-    state = r.state
-    render()
-    renderUpdate()
-    $("update-status").className = "status done"
-    $("update-status").textContent = `Installed ${r.files} file${r.files === 1 ? "" : "s"}.`
-    if (r.launcherChanged && await confirmBox("Restart the launcher?", "The update includes a new launcher. Restart it now to use the new version.", "Restart")) await call("restart")
-  } catch (e) {
-    $("update-status").className = "status error"
-    $("update-status").textContent = e.message
-    renderUpdate()
-  } finally {
-    $("update-check").disabled = false
-    $("progress").classList.remove("on")
-  }
-})
-function onProgress(d) {
-  $("progress").querySelector(".bar").style.width = Math.round(d.p * 100) + "%"
-  $("update-status").textContent = d.text
-}
 
 // ---- profiles: each one's saves and backups (Profiles.cs)
 
@@ -613,55 +518,8 @@ $("photo-reveal").onclick = () => guarded(() => call("photos.reveal", photoId))
 $("photos-folder").onclick = () => guarded(() => call("photos.reveal", null))
 
 async function refresh() {
-  await guarded(async () => { state = await call("state"); render(); renderUpdate() })
+  await guarded(async () => { state = await call("state"); render() })
 }
 
-// ---- report a bug
-
-async function loadReport() {
-  const r = await call("report.state")
-  $("share-logs").classList.toggle("on", r.shareLogs)
-  $("share-status").textContent = !r.shareLogs ? "" : r.lastError ? "Last try didn't send: " + r.lastError
-    : r.lastSent && !r.lastSent.startsWith("0001") ? "Last log sent " + new Date(r.lastSent).toLocaleString() : ""
-  const log = await call("report.preview")
-  // the end matters most (where it went wrong); the whole log is sent
-  $("log-preview").textContent = log ? (log.length > 60000 ? "…\n" + log.slice(-60000) : log) : "No play.log yet: it's written when the game runs."
-  if (log) $("log-preview").scrollTop = $("log-preview").scrollHeight
-}
-$("bug-log").onclick = () => $("bug-log").classList.toggle("on")
-$("share-logs").onclick = () => guarded(async () => {
-  const r = await call("report.shareLogs", !$("share-logs").classList.contains("on"))
-  $("share-logs").classList.toggle("on", r.shareLogs)
-  toast(r.shareLogs ? "Thanks! Your play.log will be sent after each session." : "Log sharing is off.", true)
-})
-$("bug-send").onclick = () => guarded(async () => {
-  $("bug-send").disabled = true
-  $("bug-status").textContent = "Sending…"
-  try {
-    const r = await call("report.send", { title: $("bug-title").value, description: $("bug-text").value, contact: $("bug-contact").value, withLog: $("bug-log").classList.contains("on") })
-    $("bug-title").value = $("bug-text").value = ""
-    $("bug-status").textContent = `Sent: report ${r.id}. Thanks!`
-    toast("Report sent. Thanks!", true)
-  } catch (e) {
-    $("bug-status").textContent = ""
-    throw e
-  } finally {
-    $("bug-send").disabled = false
-  }
-})
-
-// First start: log sharing is on unless turned off, so say so before anything is sent.
-async function sharingNotice() {
-  const r = await call("report.state")
-  if (r.noticeShown) return
-  // Shown is what counts: closing the launcher with the box up mustn't keep sharing off for good
-  const asked = askBox("Sharing play.log",
-    "To help find bugs on PCs like yours, the launcher sends each session's play.log to the developers: your hardware, drivers, settings, frame rates and errors, and the list of graphics pipelines the game built (hashes only, so later versions can build them on the first start). Your Windows user name and PC name are removed first. " +
-    "This is on by default. To opt out, open the Report tab and switch off \"Share play.log after each session\".",
-    "Got it", { no: "Open Report tab" })
-  await call("report.noticeShown")
-  if ((await asked) === null) document.querySelector("[data-tab=report]").click()
-}
-
-refresh().then(() => guarded(sharingNotice)).then(() => checkUpdates(true))
+refresh()
 setInterval(() => { if (!document.hidden && $("confirm").hidden && !["SELECT", "INPUT"].includes(document.activeElement.tagName)) refresh() }, 5000)

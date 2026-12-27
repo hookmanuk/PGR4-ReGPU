@@ -98,8 +98,14 @@ void Load()
             g_settings.vrScale = atoi(value.c_str());
         else if (key == "vr_fov")
             g_settings.vrFov = float(atof(value.c_str()));
-        else if (key == "screen_shake")
-            g_settings.screenShake = atoi(value.c_str());
+        else if (key == "hud_scale")
+            g_settings.hudScale = atoi(value.c_str());
+        else if (key == "hud_distance")
+            g_settings.hudDistance = atoi(value.c_str());
+        else if (key == "road_bumps")
+            g_settings.roadBumps = value == "1";
+        else if (key == "lens_mask")
+            g_settings.lensMask = value == "1";
         else if (key == "motion_blur")
             g_settings.motionBlur = atoi(value.c_str());
         else if (key == "wheel_reverse")
@@ -133,6 +139,14 @@ void Load()
         g_settings.vrScale = atoi(v);
     if (const char* v = getenv("PGR4_VR_FOV"))
         g_settings.vrFov = float(atof(v));
+    if (const char* v = getenv("PGR4_HUD_SCALE"))
+        g_settings.hudScale = atoi(v);
+    if (const char* v = getenv("PGR4_HUD_DISTANCE"))
+        g_settings.hudDistance = atoi(v);
+    if (const char* v = getenv("PGR4_ROAD_BUMPS"))
+        g_settings.roadBumps = atoi(v) != 0;
+    if (const char* v = getenv("PGR4_LENS_MASK"))
+        g_settings.lensMask = atoi(v) != 0;
     if (const char* v = getenv("PGR4_MOTION_BLUR"))
         g_settings.motionBlur = atoi(v);
     if (const char* v = getenv("PGR4_SCREEN_SHAKE"))
@@ -241,7 +255,7 @@ void SaveSettings()
     out << "sharpness=" << s.sharpness << "\n";
     out << "anisotropy=" << s.anisotropy << "\n";
     out << "hide_shader_overlay=" << (s.hideShaderOverlay ? 1 : 0) << "\n";
-    out << "vr=" << (s.vr ? 1 : 0) << "\nvr_eye=" << s.vrEye << "\nvr_scale=" << s.vrScale << "\nmotion_blur=" << s.motionBlur << "\nvr_fov=" << s.vrFov << "\nscreen_shake=" << s.screenShake << "\n";
+    out << "vr=" << (s.vr ? 1 : 0) << "\nvr_eye=" << s.vrEye << "\nvr_scale=" << s.vrScale << "\nlens_mask=" << (s.lensMask ? 1 : 0) << "\nhud_scale=" << s.hudScale << "\nhud_distance=" << s.hudDistance << "\nroad_bumps=" << (s.roadBumps ? 1 : 0) << "\nmotion_blur=" << s.motionBlur << "\nvr_fov=" << s.vrFov << "\n";
     out << "wheel_strength=" << s.wheelStrength << "\nwheel_spring=" << s.wheelSpring << "\nwheel_reverse=" << (s.wheelReverse ? 1 : 0)
         << "\nwheel_rotation=" << s.wheelRotation << "\n";
     if (s.drawWorkers >= 0)

@@ -21,12 +21,16 @@ struct Settings
     bool threadPinning = true;           // the main thread and the command processor get a core each (kernel/thread.cpp, PGR4_PIN)
     int anisotropy = -1;                 // texture filtering: -1 the game's own, 0 none (trilinear), 2-16 samples
     bool hideShaderOverlay = true;       // no shader compiler box in the corner (REGPU_NO_OVERLAY); on by default
-    bool vr = false;                     // the headset (OpenXR), through ReGPU's VR layer
+    bool vr = true;                      // the headset (OpenXR), through ReGPU's VR layer
     std::string vrEye;                   // the eye size, "WxH" (empty: what the headset recommends, times vrScale)
     int vrScale = 100;                   // the launcher's VR resolution: percent of the headset's recommended size, per side
     float vrFov = 1.05f;                 // the game's camera sees this much past the eyes in VR (what it culls against)
     int motionBlur = 0;                  // VR: the game's full-screen motion blur (flat always has it)
-    int screenShake = -1;                // the camera's speed and passing shake: 0 off, 1 on; -1 off in VR, on flat
+    bool lensMask = false;               // VR: don't draw what the headset's driver says its lenses hide (black there)
+    int hudScale = 130;                  // VR, in the car: the size of the race display (map, speed, position), percent
+    int hudDistance = 50;                // VR, in the car: how far away the race display is, centimetres
+    bool roadBumps = false;              // VR, in the car: the camera's jolts over bumps and in fast corners (hooks/vr.cpp)
+    int screenShake = 0;                 // the camera's speed and passing shake: always off (PGR4_SCREEN_SHAKE=1 for testing)
     // The 0.1.2 renderer threading, each -1 auto (on), 0 off, 1 on (see regpu_host.cpp):
     // draw_workers, early_fences, async_splits in settings.ini.
     int drawWorkers = -1, earlyFences = -1, asyncSplits = -1;

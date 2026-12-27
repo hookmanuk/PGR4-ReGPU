@@ -9,10 +9,15 @@
 // itself: full input, full lock on screen. The front wheels' angle at render object+348 has the opposite sign to the
 // game's processed steering input.
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
+#include <regpu/regpu.h>
+
 #include "kernel/imports.h"
+#include "live_switch.h"
 #include "log.h"
 #include "memory.h"
 #include "input/wheel.h"
@@ -137,5 +142,49 @@ PPC_FUNC(sub_824AB168)
                 *GuestPtr<uint32_t>(state + 368) = *GuestPtr<uint32_t>(params + 44); // both big-endian: copied as is
         }
     }
+    // VR with a controller: the wheel in front of you copied each flick of the stick at once, left and right through a corner, as no
+    // driver's hands could. Drawn through a smooth follower instead (critically damped, about 0.4 s behind); the
+    // car's own steering is untouched. PGR4_VR_RAW_WHEEL=1: as the game has it.
+    static LiveSwitch rawWheel("PGR4_VR_RAW_WHEEL");
+    const bool follow = !Enabled() && !rawWheel && params && params == g_playerParams.load(std::memory_order_relaxed) && regpu::VrActive() && !WheelRead().present;
+    const uint32_t realTarget = follow ? *GuestPtr<uint32_t>(params + 44) : 0;
+    if (follow)
+    {
+        static float at = 0, speed = 0;
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::chrono::duration<float>(now - last).count();
+        last = now;
+        const float target = LoadFloat(params + 44);
+        if (target == target && target > -4.0f && target < 4.0f)
+        {
+            if (dt > 0.25f) // a new race, or back from a pause
+                at = target, speed = 0;
+            else
+            {
+                constexpr float w = 5.0f;
+                const float x = at - target, c = speed + w * x, e = std::exp(-w * dt);
+                at = target + (x + c * dt) * e;
+                speed = (speed - w * c * dt) * e;
+            }
+            StoreFloat(params + 44, at);
+            const uint32_t table = __builtin_bswap32(*GuestPtr<uint32_t>(ctx.r4.u32 + 124));
+            const uint32_t state = table ? __builtin_bswap32(*GuestPtr<uint32_t>(table)) + __builtin_bswap16(*GuestPtr<uint16_t>(ctx.r3.u32 + 234)) : 0;
+            if (state - 0x40000000u < 0x60000000u - 0x400u)
+                StoreFloat(state + 368, at); // (the game's own blend towards the target: nothing left to do)
+        }
+    }
+    // VR: the game also shakes the wheel and the hands on it with random noise (sub_824857E0) that grows with the speed: r3's +208 how
+    // much. From the driver's seat they shivered in every corner. Off for the player's car; PGR4_VR_HAND_SHAKE=1: as the game has it.
+    static LiveSwitch shake("PGR4_VR_HAND_SHAKE");
+    const uint32_t shakeAt = ctx.r3.u32 + 208;
+    const bool still = !shake && params && params == g_playerParams.load(std::memory_order_relaxed) && regpu::VrActive();
+    const uint32_t realShake = still ? *GuestPtr<uint32_t>(shakeAt) : 0;
+    if (still)
+        *GuestPtr<uint32_t>(shakeAt) = 0;
     __imp__sub_824AB168(ctx, base);
+    if (still)
+        *GuestPtr<uint32_t>(shakeAt) = realShake;
+    if (follow)
+        *GuestPtr<uint32_t>(params + 44) = realTarget;
 }

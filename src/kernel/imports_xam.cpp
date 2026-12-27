@@ -982,6 +982,19 @@ GUEST_EXPORT(XamInputGetState)
         if (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= lookBack)
             s.ry = -32767;
     }
+    // VR: Back (the pad's, the wheel's or the keyboard's Tab) recentres the seat on the head, as F8 does (regpu_host.cpp).
+    // The game doesn't see the press.
+    if (ctx.r3.u32 == 0 && regpu::VrActive())
+    {
+        static std::atomic<bool> backDown{ false };
+        const bool back = (s.buttons & XINPUT_GAMEPAD_BACK) != 0;
+        if (back != backDown.exchange(back) && back)
+        {
+            regpu::VrRecentre();
+            Log("vr: Back: recentre");
+        }
+        s.buttons &= ~XINPUT_GAMEPAD_BACK;
+    }
     MenuHoldDelay(ctx.r3.u32, s);
     static std::atomic<uint32_t> packet{ 0 };
     const uint32_t state = ctx.r5.u32;

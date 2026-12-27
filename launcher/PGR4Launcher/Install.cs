@@ -89,16 +89,19 @@ public sealed class GameSettings
     public int BikeRotation { get; set; } // degrees of the wheel that steer a bike lock to lock (0: as cars)
     public Dictionary<string, int> Ffb { get; set; } = FfbKeys.ToDictionary(k => k, k => k == "rumble" ? 0 : 100);
     public bool HideShaderOverlay { get; set; } = true; // on unless turned off
-    public bool Vr { get; set; }           // play in the headset (OpenXR)
+    public bool Vr { get; set; } = true;    // play in the headset (OpenXR): on unless turned off
     public int VrScale { get; set; } = 100; // VR resolution: percent of the headset's recommended size, per side
+    public bool LensMask { get; set; }     // VR: skip what the headset's driver says its lenses hide
+    public int HudScale { get; set; } = 130; // VR, in the car: the race display's size, percent
+    public int HudDistance { get; set; } = 50; // VR, in the car: how far away the race display is, centimetres
+    public bool RoadBumps { get; set; }    // VR, in the car: the view jolts over bumps and in fast corners: off unless asked for
     public bool MotionBlur { get; set; }   // VR: the game's motion blur: off unless asked for (flat always has it)
-    public bool ScreenShake { get; set; }  // the camera's speed and passing shake: off unless turned on
     // FSR 1 (upscaler=fsr1): the scene's share of the resolution per axis, one of the game's presets
     // (Options.RenderScale; 100 = native), and its sharpening 0-100 (sharpness 0-1). Off at 100 and 0.
     public int RenderScale { get; set; } = 100;
     public int Sharpening { get; set; }
 
-    static readonly string[] Known = ["vr", "vr_scale", "motion_blur", "screen_shake", "profile", "resolution", "aspect", "fullscreen", "vsync", "max_fps", "msaa", "enhance", "skip_intro", "low_performance", "thread_pinning", "language", "anisotropy", "hide_shader_overlay", "upscaler", "upscale_quality", "sharpness", "wheel_strength", "wheel_spring", "wheel_reverse", "wheel_rotation", "ffb_mode", "ffb_model", "steer_anim", "steer_linear", "shifter_clutch", "car_rotation", "bike_rotation", .. FfbKeys.Select(k => "ffb_" + k)];
+    static readonly string[] Known = ["vr", "vr_scale", "hud_scale", "hud_distance", "lens_mask", "road_bumps", "motion_blur", "screen_shake", "profile", "resolution", "aspect", "fullscreen", "vsync", "max_fps", "msaa", "enhance", "skip_intro", "low_performance", "thread_pinning", "language", "anisotropy", "hide_shader_overlay", "upscaler", "upscale_quality", "sharpness", "wheel_strength", "wheel_spring", "wheel_reverse", "wheel_rotation", "ffb_mode", "ffb_model", "steer_anim", "steer_linear", "shifter_clutch", "car_rotation", "bike_rotation", .. FfbKeys.Select(k => "ffb_" + k)];
     // upscale_quality's presets (src/settings.cpp SceneScale): native, 1.5x, 1.7x, 2x and 3x per axis.
     static readonly int[] QualityScale = [100, 67, 59, 50, 33];
 
@@ -141,10 +144,13 @@ public sealed class GameSettings
                 case "msaa": s.Msaa = int.TryParse(v, out var m) ? m : 1; break;
                 case "enhance": break; // (enhanced lighting is off for now)
                 case "skip_intro": s.SkipIntro = v == "1"; break;
-                case "vr": s.Vr = v == "1"; break;
+                case "vr": s.Vr = v != "0"; break;
                 case "vr_scale": s.VrScale = int.TryParse(v, out var vs) ? Math.Clamp(vs, 50, 200) : 100; break;
+                case "lens_mask": s.LensMask = v == "1"; break;
+                case "hud_scale": s.HudScale = int.TryParse(v, out var hs) ? Math.Clamp(hs, 80, 200) : 130; break;
+                case "hud_distance": s.HudDistance = int.TryParse(v, out var hd) ? Math.Clamp(hd, 30, 300) : 50; break;
+                case "road_bumps": s.RoadBumps = v == "1"; break;
                 case "motion_blur": s.MotionBlur = v == "1"; break;
-                case "screen_shake": s.ScreenShake = v == "1"; break;
                 case "low_performance": s.LowPerformance = v == "1"; break;
                 case "thread_pinning": s.ThreadPinning = v != "0"; break;
                 case "language": s.Language = int.TryParse(v, out var l) && l > 0 ? l : 1; break;
@@ -181,7 +187,7 @@ public sealed class GameSettings
         sb.Append($"resolution={Resolution}\naspect={Aspect}\nfullscreen={B(Fullscreen)}\nvsync={B(Vsync)}\n");
         sb.Append($"max_fps={Math.Clamp(MaxFps, 30, 360)}\nmsaa={Msaa}\nenhance=0\nskip_intro={B(SkipIntro)}\nlow_performance={B(LowPerformance)}\nthread_pinning={B(ThreadPinning)}\nlanguage={Language}\n");
         sb.Append($"anisotropy={(Anisotropy < 0 ? -1 : Math.Clamp(Anisotropy, 0, 16))}\nhide_shader_overlay={B(HideShaderOverlay)}\n");
-        sb.Append($"vr={B(Vr)}\nvr_scale={VrScale}\nmotion_blur={B(MotionBlur)}\nscreen_shake={B(ScreenShake)}\n");
+        sb.Append($"vr={B(Vr)}\nvr_scale={VrScale}\nhud_scale={HudScale}\nhud_distance={HudDistance}\nlens_mask={B(LensMask)}\nroad_bumps={B(RoadBumps)}\nmotion_blur={B(MotionBlur)}\n");
         sb.Append($"wheel_strength={Math.Clamp(WheelStrength, 0, 100)}\nwheel_spring={Math.Clamp(WheelSpring, 0, 100)}\nwheel_reverse={B(WheelReverse)}\nwheel_rotation={Math.Clamp(WheelRotation, 0, 3600)}\n");
         sb.Append($"ffb_model={(FfbPhysics ? "physics" : "game")}\nsteer_anim={B(SteerAnim)}\nsteer_linear={B(SteerLinear)}\nshifter_clutch={B(ShifterClutch)}\ncar_rotation={Math.Clamp(CarRotation, 0, 3600)}\nbike_rotation={Math.Clamp(BikeRotation, 0, 3600)}\n");
         foreach (var k in FfbKeys) sb.Append($"ffb_{k}={Math.Clamp(Ffb.GetValueOrDefault(k, 100), 0, 200)}\n");
@@ -294,9 +300,7 @@ public static class Game
         var devUpdate = Path.Combine(Paths.Root, "out", "tu2");
         if (!File.Exists(Path.Combine(Paths.Update, "default.xexp")) && File.Exists(Path.Combine(devUpdate, "default.xexp")))
             psi.Environment["PGR4_TITLE_UPDATE_DIR"] = devUpdate;
-        // The session's log goes up as soon as the game closes (not only at the launcher's next start)
-        var game = Process.Start(psi);
-        if (game is not null) _ = Reports.SendAfterExitAsync(game);
+        Process.Start(psi);
     }
 
     // robocopy /XC /XN /XO in install-content.cmd: what is already there is left alone. A DLC package the game has

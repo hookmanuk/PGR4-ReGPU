@@ -8,8 +8,9 @@
 //
 // Screen shake: the game's own named settings (at their fixed addresses in this executable, the value at +32).
 // Camera.Shake.Enable gates the speed shake in sub_827DD588, Camera.PassingShake.Enable the shake as a car passes
-// in sub_824BA960. Settings: screen_shake (PGR4_SCREEN_SHAKE): 0 off, 1 on; by default off in VR, on flat.
+// in sub_824BA960. Always off; PGR4_SCREEN_SHAKE=1 brings it back, for testing.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <regpu/regpu.h>
 
 #include "kernel/imports.h"
+#include "live_switch.h"
 #include "log.h"
 #include "memory.h"
 #include "settings.h"
@@ -35,11 +37,127 @@ void SetBoolSetting(uint32_t setting, bool on) { *GuestPtr<uint8_t>(setting + 32
 void ApplyScreenShake()
 {
     const Settings& s = GetSettings();
-    const bool on = s.screenShake < 0 ? !regpu::VrActive() : s.screenShake != 0;
-    if (on && s.screenShake < 0)
-        return; // flat, not asked for: as the game has it
+    const bool on = s.screenShake != 0;
     SetBoolSetting(kCameraShakeEnable, on);
     SetBoolSetting(kPassingShakeEnable, on);
+}
+// The driver's body is a ragdoll thrown about by the car's acceleration times Character.Ragdoll.VehicleForceScale (18; the value at
+// +32, the game's own at +36). Looking down in a hard corner the chest jumped up to 24 pixels of 1280 in a frame, against 0.4 at
+// zero. Off with the road bumps, from the driver's seat only.
+constexpr uint32_t kVehicleForceScale = 0x82AB3BA0;
+void ApplyDriverForce()
+{
+    static LiveSwitch keep("PGR4_VR_BUMPS");
+    const bool still = !keep && !GetSettings().roadBumps && regpu::VrSeated();
+    *GuestPtr<uint32_t>(kVehicleForceScale + 32) = still ? 0 : *GuestPtr<uint32_t>(kVehicleForceScale + 36);
+}
+}
+
+// The view from the driver's seat, without the jolts. In a hard corner the game's camera is kicked about a third of a degree up or
+// down within a frame, four or five times a second (on a straight it is still), and the headset shows the whole world jump. The nod
+// and the tilt go through a slow follower instead: a kick is spread out to nothing, a hill comes through a moment later.
+// The turning is left alone. Setting: road_bumps (PGR4_ROAD_BUMPS) 1 keeps the jolts; PGR4_VR_BUMPS=1, live.
+// m: the camera's world matrix, as sub_827D4DB8 below gives it.
+namespace
+{
+struct SteadyTrack
+{
+    // The game's own figures for the last frames, and what became of them: the game works on the next frame while the last is
+    // drawn, and asks for either several times.
+    struct Seen { float raw[12], out[12]; };
+    Seen seen[4]{};
+    uint32_t count = 0;
+    std::chrono::steady_clock::time_point last{};
+    float pitch = 0, pitchSpeed = 0, roll = 0, rollSpeed = 0;
+    float amount = 0; // 0 to 1: eased in and out as the seat is taken and left
+};
+SteadyTrack g_steady[3];
+std::mutex g_steadyLock;
+
+// A critically damped follower, exact for a target that holds during dt.
+void Follow(float& at, float& speed, float target, float w, float dt)
+{
+    const float x = at - target, c = speed + w * x, e = std::exp(-w * dt);
+    at = target + (x + c * dt) * e;
+    speed = (speed - w * c * dt) * e;
+}
+float Limit(float x, float most) { return most * std::tanh(x / most); }
+
+void SteadyCamera(float m[12])
+{
+    static LiveSwitch keep("PGR4_VR_BUMPS");
+    std::lock_guard lock(g_steadyLock);
+    const auto now = std::chrono::steady_clock::now();
+    const auto away = [&](const SteadyTrack& t) {
+        const float* p = t.seen[(t.count - 1) % 4].raw;
+        const float x = p[3] - m[3], y = p[7] - m[7], z = p[11] - m[11];
+        return x * x + y * y + z * z;
+    };
+    SteadyTrack* track = nullptr;
+    for (SteadyTrack& t : g_steady)
+        if (t.count && now - t.last < std::chrono::milliseconds(300) && away(t) < 3.0f * 3.0f && (!track || away(t) < away(*track)))
+            track = &t;
+    if (track)
+        for (uint32_t i = 0; i < std::min(track->count, 4u); i++)
+        {
+            const SteadyTrack::Seen& s = track->seen[i];
+            bool same = true;
+            for (int k = 0; k < 12 && same; k++)
+                same = std::fabs(s.raw[k] - m[k]) < 1e-4f;
+            if (same)
+            {
+                memcpy(m, s.out, sizeof(s.out));
+                return;
+            }
+        }
+    const float pitch = std::asin(std::clamp(m[6], -1.0f, 1.0f)), roll = std::atan2(m[4], m[5]);
+    float dt = track ? std::chrono::duration<float>(now - track->last).count() : 0;
+    // A cut to another place or direction starts again.
+    if (track)
+    {
+        const float* p = track->seen[(track->count - 1) % 4].raw;
+        if (p[2] * m[2] + p[6] * m[6] + p[10] * m[10] < 0.97f)
+            dt = 0;
+    }
+    if (!track)
+    {
+        track = &g_steady[0];
+        for (SteadyTrack& t : g_steady)
+            if (t.last < track->last)
+                track = &t;
+    }
+    SteadyTrack& t = *track;
+    if (dt <= 0)
+    {
+        t = {};
+        t.pitch = pitch, t.roll = roll;
+    }
+    dt = std::min(dt, 0.05f);
+    Follow(t.pitch, t.pitchSpeed, pitch, 4.0f, dt);
+    Follow(t.roll, t.rollSpeed, roll, 4.0f, dt);
+    const bool steady = !keep && !GetSettings().roadBumps && regpu::VrSeated() && std::fabs(pitch) < 0.7f && std::fabs(roll) < 0.7f;
+    t.amount = std::clamp(t.amount + (steady ? dt : -dt) * 2.0f, 0.0f, 1.0f);
+    SteadyTrack::Seen& s = t.seen[t.count % 4];
+    memcpy(s.raw, m, sizeof(s.raw));
+    if (t.amount > 0)
+    {
+        // The camera's right, up and forward by yaw, then pitch, then roll. Never far from the game's own: 3 degrees.
+        // (Not its height: the game's rear-view mirror looks from this place at a point on the car, and tilted with every centimetre.)
+        const float a = t.amount * t.amount * (3 - 2 * t.amount);
+        const float p = pitch + a * Limit(t.pitch - pitch, 0.052f), r = roll + a * Limit(t.roll - roll, 0.052f);
+        const float flat = std::sqrt(m[2] * m[2] + m[10] * m[10]);
+        const float fx = m[2] / flat, fz = m[10] / flat, cp = std::cos(p), sp = std::sin(p), cr = std::cos(r), sr = std::sin(r);
+        const float forward[3] = { fx * cp, sp, fz * cp }, level[3] = { fz, 0, -fx }, over[3] = { -fx * sp, cp, -fz * sp };
+        for (int i = 0; i < 3; i++)
+        {
+            m[i * 4 + 0] = level[i] * cr + over[i] * sr;
+            m[i * 4 + 1] = over[i] * cr - level[i] * sr;
+            m[i * 4 + 2] = forward[i];
+        }
+    }
+    memcpy(s.out, m, sizeof(s.out));
+    t.count++;
+    t.last = now;
 }
 }
 
@@ -71,7 +189,7 @@ uint32_t VrRewriteShader(uint64_t hash, std::string& hlsl, bool pixel)
     }
     // The panels' glass, its pixel shader: the place on the frame it samples came from its vertices, and interpolated along a panel
     // seen at an angle (the head turned) it is no longer the pixel's own: the text it shows through the glass slid and squashed
-    // against the same text beneath (Matt: "another layer underneath with the same text and the top layer squashes down").
+    // against the same text beneath (a player: "another layer underneath with the same text and the top layer squashes down").
     // The pixel's position instead. REGPU_VR_GLASS_INTERPOLATED=1: as before.
     if (pixel && hash == 0xb52fda521e70fc9dull && regpu::VrActive() && !getenv("REGPU_VR_GLASS_INTERPOLATED"))
     {
@@ -141,6 +259,7 @@ PPC_FUNC(sub_827D4DB8)
         const uint32_t v = LoadBE32(out + i * 4);
         memcpy(&m[i], &v, 4);
     }
+    SteadyCamera(m);
     // In the camera's axes (x right, y up, z forward) the head's z flips: g = s h s, s = diag(1, 1, -1).
     const float g[9] = { h[0], h[1], -h[2], h[3], h[4], -h[5], -h[6], -h[7], h[8] };
     float t[9];
@@ -169,6 +288,7 @@ PPC_FUNC(sub_822C0638)
     const Settings& settings = GetSettings();
     if (!regpu::VrActive())
         return;
+    ApplyDriverForce();
     float across, down;
     {
         static std::set<uint32_t> seen;
@@ -200,4 +320,24 @@ bool VrCameraProjection(PPCContext& ctx, uint8_t* base)
     __imp__sub_822C2410(ctx, base);
     StoreBE32(camera + 440, saved);
     return true;
+}
+
+PPC_FUNC_IMPL(__imp__sub_824B9BC8);
+
+// sub_824B9BC8: a race being set up: every player's view goes back to the first; the race's scripts (SetRaceCam,
+// sub_825CD060) then set the view the player's profile holds (+356: 0 and 1 behind the car, 2 the cockpit, bikes too), and LB
+// (SetNextCamera, sub_825CD408) writes each change there. In VR every race starts in the cockpit; LB still changes the view.
+PPC_FUNC(sub_824B9BC8)
+{
+    __imp__sub_824B9BC8(ctx, base);
+    if (!regpu::VrActive())
+        return;
+    constexpr uint32_t kProfiles = 0x82BFE2A8, kFirstPlayer = 0x8ABA8, kProfileSize = 0x22AA0, kView = 356;
+    constexpr uint32_t kCockpit = 2;
+    const uint32_t profile = LoadBE32(kProfiles + kFirstPlayer);
+    if (profile >= 4)
+        return;
+    const uint32_t view = kProfiles + profile * kProfileSize + kView;
+    Log("vr: race set up: the view was %u, starting in the cockpit", LoadBE32(view));
+    StoreBE32(view, kCockpit);
 }

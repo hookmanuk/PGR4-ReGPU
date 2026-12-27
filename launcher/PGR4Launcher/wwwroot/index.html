@@ -21,8 +21,6 @@
       <button data-tab="graphics">Graphics</button>
       <button data-tab="photos">Photos</button>
       <button data-tab="settings">Settings</button>
-      <button data-tab="report">Report</button>
-      <button data-tab="updates">Updates <span class="dot-badge" id="update-badge" hidden></span></button>
     </nav>
     <div class="top-right"></div>
     <div class="chips" id="chips"></div>
@@ -32,7 +30,7 @@
   <main class="page grid2" id="page-play">
     <section class="panel">
       <div class="panel-head"><h2>Game</h2></div>
-      <div class="toggle-row" data-tip="Plays in your headset through OpenXR (SteamVR running). F8 in the game recentres your seat. Off: on the desktop as usual.">
+      <div class="toggle-row" data-tip="Plays in your headset through OpenXR (SteamVR running). Back on the controller or wheel (or F8) recentres your view. Off: on the desktop as usual.">
         <div><div class="toggle-title">VR</div><div class="toggle-sub">Play in the headset</div></div>
         <button class="switch" id="vr" role="switch"></button>
       </div>
@@ -40,13 +38,25 @@
         <div><div class="toggle-title">VR resolution</div><div class="toggle-sub" id="vrScaleText">100%</div></div>
         <input id="vrScale" type="range" min="50" max="200" step="5" value="100" aria-label="VR resolution" style="width:45%;accent-color:currentColor">
       </div>
+      <div class="toggle-row" id="hudScaleRow" data-tip="How big the race display is in the headset, seen from the driver's seat: the map, speed, position and times. Bigger also moves the map and the rest further out to the sides, clear of the mirrors. Menus keep their size.">
+        <div><div class="toggle-title">HUD size</div><div class="toggle-sub" id="hudScaleText">130%</div></div>
+        <input id="hudScale" type="range" min="80" max="200" step="5" value="130" aria-label="HUD size" style="width:45%;accent-color:currentColor">
+      </div>
+      <div class="toggle-row" id="hudDistanceRow" data-tip="How far in front of you the race display floats, seen from the driver's seat. It keeps the same place and size in your view; only its depth changes. Near matches the wheel and dashboard, far matches the road. Menus stay at 2 metres.">
+        <div><div class="toggle-title">HUD distance</div><div class="toggle-sub" id="hudDistanceText">50 cm</div></div>
+        <input id="hudDistance" type="range" min="30" max="300" step="10" value="50" aria-label="HUD distance" style="width:45%;accent-color:currentColor">
+      </div>
+      <div class="toggle-row" data-tip="Skips drawing the corners your headset's driver says you can't see, and leaves them black. A little lighter on the graphics card. Turn it off if you can see its edge.">
+        <div><div class="toggle-title">Headset mask</div><div class="toggle-sub">Black corners outside the lenses, a little faster</div></div>
+        <button class="switch" id="lensMask" role="switch"></button>
+      </div>
       <div class="toggle-row" data-tip="The game's blur of the whole picture at speed, in VR. Off is sharper, kinder in a headset and much lighter on the graphics card.">
         <div><div class="toggle-title">Motion blur</div><div class="toggle-sub">Blur of the picture at speed</div></div>
         <button class="switch" id="motionBlur" role="switch"></button>
       </div>
-      <div class="toggle-row" data-tip="The camera's shake at speed and as cars pass. Off is much kinder in a headset.">
-        <div><div class="toggle-title">Screen shake</div><div class="toggle-sub">Camera shake at speed</div></div>
-        <button class="switch" id="screenShake" role="switch"></button>
+      <div class="toggle-row" data-tip="In VR, from the driver's seat: the view and the driver's body jolt over bumps and in fast corners, as the game does it. Off keeps both steady; hills and turning still come through.">
+        <div><div class="toggle-title">Road bumps</div><div class="toggle-sub">The view jolts in fast corners</div></div>
+        <button class="switch" id="roadBumps" role="switch"></button>
       </div>
       <div class="toggle-row" data-tip="Skips the legal screen and the splash videos and goes straight to the title screen.">
         <div><div class="toggle-title">Skip intro videos</div><div class="toggle-sub">Straight to "Press START"</div></div>
@@ -74,21 +84,6 @@
   <!-- GRAPHICS -->
   <main class="page grid3" id="page-graphics" hidden>
     <section class="panel">
-      <div class="panel-head"><h2>Display</h2></div>
-      <label class="field" data-tip="The size the game renders at. Your display's own modes from 1280x720 up.">
-        <span>Resolution</span>
-        <select id="resolution"></select>
-      </label>
-      <div class="field">
-        <span>Display mode</span>
-        <div class="segmented" id="display">
-          <button data-full="0" data-tip="A normal window you can move and resize.">Windowed</button>
-          <button data-full="1" data-tip="Fills the main display without changing its mode. A narrower aspect ratio is centred with black bars.">Fullscreen</button>
-        </div>
-      </div>
-    </section>
-
-    <section class="panel">
       <div class="panel-head"><h2>Anti-aliasing &amp; image</h2></div>
       <label class="field" data-tip="Multisample anti-aliasing: smooths the edges of objects as they are drawn. Each step costs GPU time: 4x is a good balance on most cards. It doesn't smooth fences, trees or crowds.">
         <span>MSAA</span>
@@ -98,32 +93,10 @@
         <span>Anisotropic filtering</span>
         <select id="anisotropy"></select>
       </label>
-      <!-- FSR 1 is off for now (the game ignores it): FSR 4 is to replace it. -->
-      <label class="field" hidden data-tip="Renders the 3D scene at fewer pixels and upscales it with AMD FSR 1; the HUD and menus stay at full resolution. Lower is faster on weak graphics cards (laptops, older GPUs); most PCs are limited by the CPU and gain little. 100% renders at full resolution.">
-        <span>Render scale (FSR 1)</span>
-        <select id="renderScale"></select>
-      </label>
-      <label class="field" hidden data-tip="AMD CAS-style sharpening (FSR 1's RCAS) on the upscaled scene. Works at any render scale; at 100% it only sharpens. Almost free.">
-        <span>Sharpening</span>
-        <select id="sharpening"></select>
-      </label>
     </section>
 
-    <div class="stack">
     <section class="panel">
       <div class="panel-head"><h2>Performance</h2></div>
-      <label class="field" data-tip="The frame-rate cap. The game's physics run at this rate too, so very high caps need a fast CPU. With VSync on, the display's refresh rate also limits it.">
-        <span>Max FPS</span>
-        <select id="maxFps"></select>
-      </label>
-      <label class="field" id="customFpsField" data-tip="Any cap from 30 to 360 fps." hidden>
-        <span>Custom FPS cap</span>
-        <input id="customFps" type="number" min="30" max="360" step="1">
-      </label>
-      <div class="toggle-row" data-tip="Waits for the display's refresh: no tearing, slightly more input lag.">
-        <div><div class="toggle-title">VSync</div><div class="toggle-sub">Sync frames to the display</div></div>
-        <button class="switch" id="vsync" role="switch"></button>
-      </div>
       <div class="toggle-row" data-tip="For older CPUs (for example AMD FX or early Intel Core). Turns off renderer optimisations that speed up modern PCs but slow down old ones. Leave it off on a recent PC.">
         <div><div class="toggle-title">Low performance mode</div><div class="toggle-sub">For older CPUs</div></div>
         <button class="switch" id="lowPerformance" role="switch"></button>
@@ -133,15 +106,6 @@
         <button class="switch" id="threadPinning" role="switch"></button>
       </div>
     </section>
-
-    <section class="panel">
-      <div class="panel-head"><h2>Debug</h2></div>
-      <div class="toggle-row" data-tip="The box in the top left that shows shaders being compiled. Turning it off doesn't stop the compiling, only hides it. The first-start screen still shows.">
-        <div><div class="toggle-title">Hide shader compile pop-up</div><div class="toggle-sub">The box in the top left of the screen</div></div>
-        <button class="switch" id="hideShaderOverlay" role="switch"></button>
-      </div>
-    </section>
-    </div>
   </main>
 
   <!-- PROFILES -->
@@ -215,7 +179,7 @@
       <p class="hint">Every shader in the game is compiled on the first start and kept here, so races don't stutter later.</p>
       <div class="stats" id="shader-stats"></div>
       <div class="buttons-col">
-        <button class="ghost" id="shaders-rebuild" data-tip="Deletes the cache and starts the game, which compiles everything again behind the loading screen (a few minutes, then up to a minute of black screen while pipelines build). Use it if graphics look broken after an update.">Rebuild now</button>
+        <button class="ghost" id="shaders-rebuild" data-tip="Deletes the cache and starts the game, which compiles everything again behind the loading screen (a few minutes, then up to a minute of black screen while pipelines build). Use it if graphics look broken.">Rebuild now</button>
         <button class="ghost danger" id="shaders-delete" data-tip="Deletes the compiled shaders and pipelines. The next start rebuilds them. Nothing else is touched: saves and settings stay.">Delete cache</button>
         <button class="ghost" data-open="shaders" data-tip="Opens Documents\pgr4, where the cache lives.">Open folder</button>
       </div>
@@ -239,61 +203,8 @@
       <div class="buttons-col">
         <button class="ghost" data-open="user" data-tip="Saves, settings, caches, DLC and the title update.">Open user folder</button>
         <button class="ghost" data-open="install" data-tip="The installed game and this launcher.">Open install folder</button>
-        <button class="ghost" data-open="log" data-tip="out\play.log: send it with bug reports.">Open logs</button>
+        <button class="ghost" data-open="log" data-tip="The log of the last session: out\play.log.">Open logs</button>
       </div>
-    </section>
-  </main>
-
-  <!-- REPORT -->
-  <main class="page grid-report" id="page-report" hidden>
-    <section class="panel">
-      <div class="panel-head"><h2>Report a bug</h2></div>
-      <p class="hint">Goes straight to the developers. Your Windows user name and PC name are removed from everything sent.</p>
-      <label class="field"><span>What went wrong, in a few words</span><input id="bug-title" maxlength="120" spellcheck="true" placeholder="Black screen after the race loads in Tokyo"></label>
-      <label class="field"><span>What happened, and what you were doing</span><textarea id="bug-text" rows="8" maxlength="8000" spellcheck="true" placeholder="Steps to make it happen again help the most."></textarea></label>
-      <label class="field"><span>Discord name, if you'd like a reply (optional)</span><input id="bug-contact" maxlength="64" spellcheck="false"></label>
-      <div class="toggle-row" data-tip="Adds out\play.log from your last session: your hardware, drivers, settings and what the game did. It's the most useful part of a report. Check what's in it on the right.">
-        <div><div class="toggle-title">Attach play.log</div><div class="toggle-sub">From your last session</div></div>
-        <button class="switch on" id="bug-log" role="switch"></button>
-      </div>
-      <div class="buttons-row">
-        <button class="primary" id="bug-send">Send report</button>
-      </div>
-      <div class="status" id="bug-status"></div>
-    </section>
-    <section class="panel">
-      <div class="panel-head"><h2>Help testing</h2></div>
-      <div class="toggle-row" data-tip="After each session, the launcher sends that session's play.log (hardware, drivers, settings, frame rates and errors, with your user and PC names removed) so problems on PCs like yours get found. It also sends the list of graphics pipelines the game has built (hashes only), so future versions can build them all on the first start. On by default; switch it off here to opt out.">
-        <div><div class="toggle-title">Share play.log after each session</div><div class="toggle-sub">On by default: switch off to opt out</div><div class="toggle-sub" id="share-status"></div></div>
-        <button class="switch on" id="share-logs" role="switch"></button>
-      </div>
-      <div class="panel-head"><h2>What gets sent</h2></div>
-      <p class="hint">Your last play.log exactly as it would be sent.</p>
-      <pre class="log-preview" id="log-preview">Loading…</pre>
-    </section>
-  </main>
-
-  <!-- UPDATES -->
-  <main class="page grid-updates" id="page-updates" hidden>
-    <section class="panel">
-      <div class="panel-head"><h2>Version</h2></div>
-      <div class="versions">
-        <div><div class="v-label">Installed</div><div class="v-num" id="v-installed">-</div></div>
-        <div class="arrow">→</div>
-        <div><div class="v-label">Latest</div><div class="v-num" id="v-latest">-</div></div>
-      </div>
-      <div class="update-state" id="update-state"></div>
-      <div class="buttons-col">
-        <button class="primary" id="update-apply" disabled data-tip="Downloads the patch from GitHub and installs it over this install. Close the game first.">Download &amp; install</button>
-        <button class="ghost" id="update-check" data-tip="Asks GitHub for the latest release.">Check again</button>
-        <button class="ghost" id="update-page" data-tip="Opens the release page in your browser.">Release page</button>
-      </div>
-      <div class="progress" id="progress"><div class="bar"></div></div>
-      <div class="status" id="update-status"></div>
-    </section>
-    <section class="panel notes-panel">
-      <div class="panel-head"><h2 id="notes-title">Release notes</h2></div>
-      <div class="notes" id="notes"><div class="empty">Checking GitHub…</div></div>
     </section>
   </main>
 

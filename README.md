@@ -1,3 +1,64 @@
+# Project Gotham Racing 4 VR
+
+**Play Project Gotham Racing 4 in a PC VR headset**, from the driver's seat, in full stereo 3D with head tracking.
+
+This is a modified version of [PGR4:ReGPU](https://github.com/zer0ducksgiven/PGR4-ReGPU). Each release has the number of the PGR4:ReGPU release it is based on: 0.5.5-vr is PGR4:ReGPU 0.5.5 with VR. It is not made or supported by the PGR4:ReGPU team, so please don't report its problems to them.
+
+### What you need
+
+- Windows 10 or 11 (64-bit) and a Direct3D 12 graphics card
+- A PC VR headset that works with OpenXR, for example through SteamVR
+- A controller or a steering wheel
+- Your own Xbox 360 disc image (`.iso`) of Project Gotham Racing 4, the World version (En, Ja, Fr, De, Es, It, Zh, Ko, Pl, Ru, Cs, Hu)
+- Title Update #2 for the game (a file named like `TU_16L61VP_...`)
+- About 7 GB of free disk space
+
+### Install and play
+
+1. Download `PGR4-VR-Setup-<version>.exe` from the [latest release](../../releases/latest) and run it.
+2. Choose your disc image and title update when it asks. It then builds the game files from your disc, which takes a few minutes.
+3. Connect the headset and start SteamVR, or your headset's own OpenXR software.
+4. Open **Project Gotham Racing 4 VR** from the Start menu and press **Play**. The first start prepares the game's shaders, which takes a few minutes more.
+
+No disc files are included. The installer is not signed, so Windows may warn you the first time: choose **More info > Run anyway**.
+
+It installs beside the original PGR4:ReGPU, not over it. The two share their saves and settings, in `Documents\pgr4`.
+
+### In the headset
+
+- **Back** on the controller or wheel, or **F8** on the keyboard, recentres the view.
+- **LB** changes the camera. Every race starts in the cockpit view, which is the one VR is made for.
+
+These are in the launcher:
+
+| Setting | Default | What it does |
+|---|---|---|
+| **VR resolution** | 100% | Sharpness of the picture. If the game stutters, lower this first |
+| **HUD size** | 130% | Size of the map, speed and position in a race. A bigger HUD sits further out, clear of the mirrors |
+| **HUD distance** | 50 cm | How far away that display floats |
+| **Road bumps** | Off | Lets the view jolt over bumps and in fast corners, as in the original game |
+| **Motion blur** | Off | The game's blur at speed |
+| **Headset mask** | Off | Skips drawing the corners your lenses hide, for a little more speed |
+
+MSAA and the other settings on the **Graphics** tab work in VR too.
+
+### Good to know
+
+- Only the cockpit view in cars has been properly tested. The other cameras and motorbikes work, but may have problems.
+- At some HUD sizes, the map can cover part of a side mirror in left-hand-drive cars. Raise **HUD size** if it does.
+- Camera shake is always off.
+- This version doesn't check for updates or send any logs or reports. New versions appear on the [releases page](../../releases).
+
+To play on a monitor instead, switch **VR** off in the launcher.
+
+### Building a release
+
+Build the game as described under [Building](#building). Unpack Python's `python-3.12-embed-amd64.zip` into `out\pyembed\py`, install Inno Setup 6, then run [`installer/build-installer.ps1`](installer/build-installer.ps1) with `-Version`.
+
+**Everything below is PGR4:ReGPU's own README.** Its downloads install the original port, without VR.
+
+---
+
 # PGR4:ReGPU
 
 A native PC port of **Project Gotham Racing 4** (Bizarre Creations, 2007, Xbox 360). It is not an

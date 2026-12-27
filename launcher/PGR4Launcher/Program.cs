@@ -5,7 +5,7 @@ internal static class Program
     [STAThread]
     static int Main(string[] args)
     {
-        // --apply <patch.zip>: install a downloaded patch (as the Updates tab does) and report how it went
+        // --apply <patch.zip>: install a downloaded patch and report how it went
         int apply = Array.IndexOf(args, "--apply");
         if (apply >= 0 && apply + 1 < args.Length)
         {
@@ -25,10 +25,6 @@ internal static class Program
             try
             {
                 Game.Launch();
-                // no window to keep the launcher alive: wait for the game here so its log is sent when it closes
-                for (int i = 0; i < 60 && !Game.Running; i++) Thread.Sleep(500);
-                while (Game.Running) Thread.Sleep(2000);
-                Reports.SendLastLogAsync().Wait();
                 return 0;
             }
             catch (Exception ex) { Platform.Error("Project Gotham Racing 4 ReGPU", ex.Message); return 1; }
@@ -55,7 +51,6 @@ internal static class Program
             return 1;
         }
         _ = new Bridge(window) { Controls = new BindingsHost(window) };
-        _ = Reports.SendLastLogAsync(); // opted in: the last session's play.log
         window.WaitForClose();
         return 0;
     }

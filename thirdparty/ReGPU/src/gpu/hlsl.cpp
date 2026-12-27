@@ -1373,19 +1373,31 @@ void VrPatch(std::string& h)
         if (dot != std::string::npos)
         {
             const std::string reg = line.substr(r + 9, dot - (r + 9)); // "r3"
+            // Only while the register still holds it: the world's shader puts the direction to the camera there afterwards, and the
+            // eye's matrix on that gave each eye other reflections (the start lights: black lamps in one eye, grey in the other).
+            size_t until = h.size();
+            for (size_t at = pos; (at = h.find(" " + reg + ".", at)) != std::string::npos; at++)
+            {
+                const size_t mask = at + reg.size() + 2, end = h.find_first_not_of("xyzw", mask);
+                if (end != std::string::npos && end > mask && h.compare(end, 3, " = ") == 0)
+                {
+                    until = at;
+                    break;
+                }
+            }
             // Or hands it on as it is: PGR4's car glass, which shows the resolved frame through itself. From the game's camera it
             // sampled another part of the eye's image: a ghost of the view ahead on the windows, sliding as the head turned.
             {
                 const std::string same = "v = max((" + reg + ".xyzw), (" + reg + ".xyzw)); o[", toSame = "v = VrEyeClip(" + reg + ".xyzw); o[";
-                for (size_t at = pos; (at = h.find(same, at)) != std::string::npos; at += toSame.size())
-                    h.replace(at, same.size(), toSame);
+                for (size_t at = pos; (at = h.find(same, at)) < until; at += toSame.size())
+                    h.replace(at, same.size(), toSame), until += toSame.size() - same.size();
             }
             const std::string from = "Mul9((" + reg + ".xyzw), (vc[", to = "Mul9(VrEyeClip(" + reg + ".xyzw), (vc[";
-            for (size_t at = pos; (at = h.find(from, at)) != std::string::npos; at += to.size())
+            for (size_t at = pos; (at = h.find(from, at)) < until; at += to.size())
             {
                 const size_t end = h.find('\n', at);
                 if (h.find("o[", at) < end) // into an output
-                    h.replace(at, from.size(), to);
+                    h.replace(at, from.size(), to), until += to.size() - from.size();
             }
         }
     }

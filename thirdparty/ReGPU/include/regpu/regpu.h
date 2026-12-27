@@ -234,6 +234,8 @@ void SetGameWidescreen(bool on);
 bool VrActive();
 // VrRecentre: the seat moves to where the head is now, at the next frame.
 void VrRecentre();
+// VrSeated: the in-car view: the camera sits in a car, whose own draws are held still in front of the player.
+bool VrSeated();
 bool VrHeadRotation(float rows[9]);
 // How far the eyes see from straight ahead, as tangents: the largest of either eye's left and right, and of up and down.
 bool VrEyeReach(float& across, float& down);

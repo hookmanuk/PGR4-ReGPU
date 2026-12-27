@@ -58,7 +58,10 @@ bool ProjectionFromViewProjection(const float rows[4][4], Projection& out);
 // `seat`, if given: a rigid move of the view first (3 rows of 4, in the seat's axes: x right, y up, z = -forward).
 void EyeMatrix(const Eye& eye, const Projection& p, float worldScale, float out[4][4], const float* seat = nullptr);
 // The HUD's box: flat clip positions (x, y in -1..1, w = 1) to a plane fixed in front of the seat.
-void HudMatrix(const Eye& eye, float out[4][4]);
+// inCar: at the size and distance asked for (REGPU_VR_HUD_SCALE, percent; REGPU_VR_HUD_CAR_DIST, cm); menus keep theirs.
+void HudMatrix(const Eye& eye, float out[4][4], bool inCar);
+// A picture an eye saw (`was`), whole, put back where that eye saw it: flat clip positions to `eye`'s, by direction only.
+void FrozenViewMatrix(const Eye& eye, const Eye& was, float out[4][4]);
 
 // The headset's frames run on their own thread and queue, as in the Uncharted and Burnout VR: xrWaitFrame, the head, a token for
 // the game; then it waits for the GPU to finish a new game frame, and only then xrBeginFrame, copies it and xrEndFrame with the pose it

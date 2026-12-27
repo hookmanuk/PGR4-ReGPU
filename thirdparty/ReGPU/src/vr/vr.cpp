@@ -870,11 +870,42 @@ void EyeMatrix(const Eye& eye, const Projection& p, float worldScale, float out[
         out[2][c] = (c == 2 ? 1.0f : 0.0f) + p.a * (out[3][c] - vz[c]);
 }
 
-void HudMatrix(const Eye& eye, float out[4][4])
+void FrozenViewMatrix(const Eye& eye, const Eye& was, float out[4][4])
 {
-    static const float dist = getenv("REGPU_VR_HUD_DIST") ? float(atof(getenv("REGPU_VR_HUD_DIST"))) : 2.0f;
-    static const float width = getenv("REGPU_VR_HUD_WIDTH") ? float(atof(getenv("REGPU_VR_HUD_WIDTH"))) : 3.2f;
+    // The direction of (x, y) in the eye it was seen by, then in the seat, then in this eye.
+    const float d[3][4] = { { (was.tanRight - was.tanLeft) / 2, 0, 0, (was.tanRight + was.tanLeft) / 2 },
+        { 0, (was.tanUp - was.tanDown) / 2, 0, (was.tanUp + was.tanDown) / 2 }, { 0, 0, 0, -1 } };
+    const float *A = was.rotation, *R = eye.rotation;
+    float e[3][4];
+    for (int c = 0; c < 4; c++)
+    {
+        float s[3];
+        for (int r = 0; r < 3; r++)
+            s[r] = A[r * 3] * d[0][c] + A[r * 3 + 1] * d[1][c] + A[r * 3 + 2] * d[2][c];
+        for (int r = 0; r < 3; r++)
+            e[r][c] = R[r] * s[0] + R[3 + r] * s[1] + R[6 + r] * s[2];
+    }
+    const float rl = eye.tanRight - eye.tanLeft, ud = eye.tanUp - eye.tanDown;
+    for (int c = 0; c < 4; c++)
+    {
+        const float forward = -e[2][c];
+        out[0][c] = (2 * e[0][c] - (eye.tanRight + eye.tanLeft) * forward) / rl;
+        out[1][c] = (2 * e[1][c] - (eye.tanUp + eye.tanDown) * forward) / ud;
+        out[2][c] = forward * 0.5f;
+        out[3][c] = forward;
+    }
+}
+
+void HudMatrix(const Eye& eye, float out[4][4], bool inCar)
+{
+    static const float scale = getenv("REGPU_VR_HUD_SCALE") ? std::clamp(float(atof(getenv("REGPU_VR_HUD_SCALE"))), 50.0f, 200.0f) / 100 : 1.0f;
+    static const float menuDist = getenv("REGPU_VR_HUD_DIST") ? float(atof(getenv("REGPU_VR_HUD_DIST"))) : 2.0f;
+    static const float menuWidth = getenv("REGPU_VR_HUD_WIDTH") ? float(atof(getenv("REGPU_VR_HUD_WIDTH"))) : 3.2f;
     static const float down = getenv("REGPU_VR_HUD_DOWN") ? float(atof(getenv("REGPU_VR_HUD_DOWN"))) : 0.0f;
+    // (The race display's own distance, centimetres. It keeps its place and size in the view: nearer is smaller by as much.)
+    static const float carDist = getenv("REGPU_VR_HUD_CAR_DIST") ? std::clamp(float(atof(getenv("REGPU_VR_HUD_CAR_DIST"))), 30.0f, 300.0f) / 100 : menuDist;
+    const float dist = inCar ? carDist : menuDist;
+    const float width = inCar ? menuWidth * scale * (carDist / menuDist) : menuWidth;
     const float height = width * 9.0f / 16.0f;
     // A point of the plane as rows over (x, y, z, 1).
     // (x, y and w over the draw's clip position, so a HUD panel drawn with some perspective keeps it.)
@@ -939,7 +970,7 @@ bool BeginPublish(ID3D12Resource* like, EyeTargets& out)
         d.Height = g_eyeH;
         d.DepthOrArraySize = 1;
         d.MipLevels = 1;
-        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET; // (the lens mask's black, renderer.cpp VrLensMaskBlack)
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         for (auto& image : slot.image)

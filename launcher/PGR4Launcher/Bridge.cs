@@ -13,7 +13,6 @@ public sealed class Bridge
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     readonly PhotinoWindow _window;
-    Updater.Release? _latest;
     /// <summary>The Controls tab's bindings.</summary>
     public BindingsHost? Controls { get; init; }
 
@@ -185,48 +184,6 @@ public sealed class Bridge
                     Platform.OpenUrl(url);
                     return null;
                 }
-            case "report.state":
-                {
-                    var o = Reports.Options.Load();
-                    return new { shareLogs = o.ShareLogs, noticeShown = o.NoticeShown, installId = o.InstallId, hasLog = Reports.LogPreview() is not null,
-                                 lastSent = o.LastSentLog, lastError = o.LastSendError };
-                }
-            case "report.shareLogs":
-                {
-                    var o = Reports.Options.Load();
-                    o.ShareLogs = a!.GetValue<bool>();
-                    // From now on: logs written before the opt-in stay on this PC.
-                    o.LastSentLog = DateTime.UtcNow;
-                    o.Save();
-                    return new { shareLogs = o.ShareLogs };
-                }
-            case "report.noticeShown":
-                {
-                    var o = Reports.Options.Load();
-                    o.NoticeShown = true;
-                    o.Save();
-                    return null;
-                }
-            case "report.preview": return Reports.LogPreview() ?? "";
-            case "report.send":
-                return new
-                {
-                    id = await Reports.SendBugAsync(Str(a, "title"), Str(a, "description"), a?["contact"]?.GetValue<string>() ?? "",
-                        a?["withLog"]?.GetValue<bool>() ?? false),
-                };
-            case "update.check":
-                _latest = await Updater.LatestAsync();
-                return UpdateInfo();
-            case "update.apply":
-                {
-                    _latest ??= await Updater.LatestAsync();
-                    var applied = await Updater.DownloadAndApplyAsync(_latest, (p, text) => Push("progress", new { p, text }));
-                    return new { applied.Files, applied.LauncherChanged, update = UpdateInfo(), state = State() };
-                }
-            case "restart":
-                System.Diagnostics.Process.Start(Environment.ProcessPath!);
-                _window.Invoke(_window.Close);
-                return null;
             default:
                 throw new ArgumentException($"Unknown command {cmd}.");
         }
@@ -235,23 +192,6 @@ public sealed class Bridge
     static string Str(JsonNode? a, string key) => a?[key]?.GetValue<string>() ?? throw new ArgumentException($"Missing {key}.");
 
     static object ProfilesState() => new { profiles = Profiles.List(), backups = Profiles.ListBackups(), running = Game.Running };
-
-    object UpdateInfo()
-    {
-        var installed = Updater.InstalledVersion();
-        return new
-        {
-            installed,
-            latest = _latest?.Version,
-            name = _latest?.Name,
-            notes = _latest?.Notes,
-            page = _latest?.Page,
-            published = _latest?.Published,
-            patchBytes = _latest?.PatchBytes ?? 0,
-            hasPatch = _latest?.PatchUrl is not null,
-            available = _latest is not null && Updater.IsNewer(_latest.Version, installed),
-        };
-    }
 
     static object State()
     {
