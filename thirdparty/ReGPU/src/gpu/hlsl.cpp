@@ -3,13 +3,25 @@
 #include <cmath>
 #include "gpu/hlsl.h"
 #include "live_switch.h"
+#include "log.h"
 #include "vr/vr.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <set>
 
 namespace
 {
 using namespace ucode;
+
+// An option read once: set, and not to 0.
+bool EnvOn(const char* name)
+{
+    const char* e = getenv(name);
+    return e && strcmp(e, "0") != 0;
+}
 
 const char kPreamble[] = R"(
 cbuffer VSConstants : register(b0)
@@ -69,8 +81,13 @@ struct VSOut
 {
     float4 pos : SV_Position;
     float4 o[16] : TEXCOORD0;
-    float2 pcoord : TEXCOORD16; // point sprite coordinate
+    float3 pcoord : TEXCOORD16; // point sprite coordinate; z the wide squeeze (below)
 };
+// The squeeze this pixel's vertices got in a wide pass (1 none, 1/wide squeezed: vertex epilogue), interpolated:
+// lookups in an image resolved from a wide pass this frame (tinfo.x bit 14) are squeezed alike, so a flat draw
+// putting such an image back on the screen (a menu panel drawn off-screen first) samples it where its squeezed
+// content lies. Exact for primitives squeezed whole or not at all (panels; full-screen layers, corners kept).
+static float gWideSqueeze = 1.0;
 
 uint Swap(uint v, uint e)
 {
@@ -283,6 +300,16 @@ float4 TFetch(uint slot, float3 coord, bool denorm, bool vertexStage, float bias
     return r;
 }
 
+// The lean 2D path (REGPU_LEAN_FETCH) folds as TFetchRaw does (bits set in renderer.cpp, REGPU_NO_TEXTURE_MIRROR).
+// The Xenos clamp modes that mirror (fetch dword 0 bits 10-15): 1 mirrored repeat folds every other
+// tile back; 3, 5 and 7 mirror once about 0 and then clamp (the sampler or the axis clamp does that).
+float2 Mirror(float2 uv, uint info)
+{
+    if ((info >> 28) & 1u) uv.x = ((info >> 30) & 1u) ? abs(uv.x) : 1.0 - abs(frac(uv.x * 0.5) * 2.0 - 1.0);
+    if ((info >> 29) & 1u) uv.y = ((info >> 31) & 1u) ? abs(uv.y) : 1.0 - abs(frac(uv.y * 0.5) * 2.0 - 1.0);
+    return uv;
+}
+
 float4 TFetchRaw(uint slot, float3 coord, bool denorm, bool vertexStage, float bias, float2 texel)
 {
     uint index = asuint(tbias[slot].y);
@@ -320,6 +347,7 @@ float4 TFetchRaw(uint slot, float3 coord, bool denorm, bool vertexStage, float b
     // the edge texels' centres; the sampler wraps.
     if ((tinfo[slot].x >> 18) & 1u) uv.x = clamp(uv.x, 0.5 / texelSize.x, 1.0 - 0.5 / texelSize.x);
     if ((tinfo[slot].x >> 19) & 1u) uv.y = clamp(uv.y, 0.5 / texelSize.y, 1.0 - 0.5 / texelSize.y);
+    if ((tinfo[slot].x >> 14) & 1u) uv.x = 0.5 + (uv.x - 0.5) * gWideSqueeze;
     if (tbias[slot].z > 0.0) uv *= tbias[slot].zw; // declared image inside a wider resolved texture (renderer.cpp)
     uint mode = FetchMode(tinfo[slot].x & 3u);
     // Vertex shaders read data tables this way (PGR4's riders: bone matrices, three texels a bone):
@@ -466,12 +494,25 @@ struct Emitter
         return s;
     }
 
+    // REGPU_FINITE_MUL=1: pixel shaders multiply plainly. The console's 0 * x = 0 only matters when x is infinite or
+    // NaN, and those come from reciprocals, roots, powers and logarithms: EmitAlu keeps their results finite instead
+    // (a compare and a select per component of every multiply, against one clamp on a few instructions).
+    bool FiniteMul() const
+    {
+        static const bool on = EnvOn("REGPU_FINITE_MUL");
+        return on && pixel;
+    }
+    std::string Mul(const std::string& a, const std::string& b) const
+    {
+        return FiniteMul() ? "((" + a + ") * (" + b + "))" : "Mul9(" + a + ", " + b + ")";
+    }
+
     std::string VectorExpr(const Alu& a, const std::string& A, const std::string& B, const std::string& C)
     {
         switch (a.vectorOp)
         {
         case 0: return A + " + " + B;
-        case 1: return "Mul9(" + A + ", " + B + ")";
+        case 1: return Mul(A, B);
         case 2: return "max(" + A + ", " + B + ")";
         case 3: return "min(" + A + ", " + B + ")";
         case 4: return "float4(" + A + " == " + B + ")";
@@ -481,13 +522,13 @@ struct Emitter
         case 8: return "frac(" + A + ")";
         case 9: return "trunc(" + A + ")";
         case 10: return "floor(" + A + ")";
-        case 11: return "Mul9(" + A + ", " + B + ") + " + C;
+        case 11: return Mul(A, B) + " + " + C;
         case 12: return "(" + A + " == 0.0) ? " + B + " : " + C;
         case 13: return "(" + A + " >= 0.0) ? " + B + " : " + C;
         case 14: return "(" + A + " > 0.0) ? " + B + " : " + C;
-        case 15: return "Dot9(" + A + ", " + B + ").xxxx";
-        case 16: return "Dot9(float4((" + A + ").xyz, 0), float4((" + B + ").xyz, 0)).xxxx";
-        case 17: return "(Dot9(float4((" + A + ").xy, 0, 0), float4((" + B + ").xy, 0, 0)) + (" + C + ").x).xxxx";
+        case 15: if (FiniteMul()) return "dot(" + A + ", " + B + ").xxxx"; return "Dot9(" + A + ", " + B + ").xxxx";
+        case 16: if (FiniteMul()) return "dot((" + A + ").xyz, (" + B + ").xyz).xxxx"; return "Dot9(float4((" + A + ").xyz, 0), float4((" + B + ").xyz, 0)).xxxx";
+        case 17: if (FiniteMul()) return "(dot((" + A + ").xy, (" + B + ").xy) + (" + C + ").x).xxxx"; return "(Dot9(float4((" + A + ").xy, 0, 0), float4((" + B + ").xy, 0, 0)) + (" + C + ").x).xxxx";
         case 18: // CUBE: operands are v.zzxy and v.yxzz; result (tc, sc, 2 * major axis, face)
             return "CubeOp(" + A + ", " + B + ")";
         case 19: { std::string t = A; return "max(max(" + t + ".x, " + t + ".y), max(" + t + ".z, " + t + ".w)).xxxx"; }
@@ -507,8 +548,8 @@ struct Emitter
         {
         case 0: return set(A + " + " + B);
         case 1: return set(A + " + ps");
-        case 2: return set("Mul9(" + A + ", " + B + ")");
-        case 3: case 4: return set("Mul9(" + A + ", ps)");
+        case 2: return set(Mul(A, B));
+        case 3: case 4: return set(Mul(A, "ps"));
         case 5: return set("max(" + A + ", " + B + ")");
         case 6: return set("min(" + A + ", " + B + ")");
         case 7: return set("float(" + A + " == 0.0)");
@@ -561,7 +602,7 @@ struct Emitter
             const char* op = a.scalarOp <= 43 ? " * " : (a.scalarOp <= 45 ? " + " : " - ");
             const char* neg = a.src[2].negate ? "-" : "";
             if (a.scalarOp <= 43)
-                return set(std::string("Mul9(") + neg + ca + ", " + neg + tb + ")");
+                return set(Mul(neg + ca, neg + tb));
             static const int negMode = getenv("REGPU_SC_NEG") ? atoi(getenv("REGPU_SC_NEG")) : 0; // 0 both, 1 constant, 2 temp
             const char* negC = negMode == 2 ? "" : neg;
             const char* negT = negMode == 1 ? "" : neg;
@@ -625,6 +666,8 @@ struct Emitter
             body += "v = saturate(v); ";
         if (!scalarKept)
             body += ScalarCode(a) + " ";
+        if (!scalarKept && FiniteMul() && a.scalarOp >= 14 && a.scalarOp <= 22)
+            body += "s = min(max(s, -1e18), 1e18); "; // (max first: a NaN becomes the bound)
         if (a.vectorOp == 29) // MAXAv: a0 from the first operand's W, after the reads
             body += "a0 = clamp(int(floor((" + A + ").w + 0.5)), -256, 255); ";
         if (a.scalarClamp)
@@ -860,9 +903,175 @@ struct Emitter
         }
     }
 
+    // Whether every vertex fetch index is simple arithmetic on the vertex index (r0.x at the start) and
+    // constants: adds, multiplies, min/max, floor and trunc in straight-line code (loops, jumps, calls,
+    // relative addressing and fetched values end it; conditional or predicated writes make what they
+    // write unknown; an index that isn't leaves its fetch constant unbounded). Then a draw of n vertices reads only what those indices reach, however large its
+    // fetch constant says the buffer is (a particle ring's constant spans to the ring's end: 2.4 MB for
+    // 8 vertices). Fills reachNodes and vertexFetchReach; leaves them empty otherwise.
+    void ScanVertexReach()
+    {
+        if (pixel)
+            return;
+        using Node = TranslatedShader::ReachNode;
+        std::vector<Node> nodes;
+        constexpr int kUnknown = -1;
+        int regs[64][4];
+        for (auto& r : regs)
+            r[0] = r[1] = r[2] = r[3] = kUnknown;
+        auto add = [&](Node n) -> int {
+            if (nodes.size() >= 128)
+                return kUnknown;
+            nodes.push_back(n);
+            return int(nodes.size() - 1);
+        };
+        auto op2 = [&](uint8_t op, int x, int y) -> int {
+            if (x == kUnknown || y == kUnknown)
+                return kUnknown;
+            return add({ op, 0, uint16_t(x), uint16_t(y), 0 });
+        };
+        auto op1 = [&](uint8_t op, int x) -> int { return op2(op, x, x); };
+        regs[0][0] = add({ ReachVertex });
+        // A source's component c (after its swizzle, abs and negate).
+        auto src = [&](const Source& s, int c) -> int {
+            const int comp = s.swizzle[c];
+            int n;
+            if (s.isConstant)
+                n = s.relative || s.reg > 255 ? kUnknown : add({ ReachConst, uint8_t(comp), 0, 0, uint16_t(s.reg) });
+            else
+                n = regs[s.reg & 63][comp];
+            if (s.abs)
+                n = op1(ReachAbs, n);
+            if (s.negate)
+                n = op1(ReachNeg, n);
+            return n;
+        };
+        std::vector<std::array<uint32_t, 4>> reach;
+        uint32_t stride = 0, constIndex = 0;
+        int index = kUnknown, ps = kUnknown;
+        for (const Cf& cf : shader.cf)
+        {
+            const CfOp op = cf.op();
+            if (op == CfOp::LoopStart || op == CfOp::LoopEnd || op == CfOp::CondCall || op == CfOp::Return || op == CfOp::CondJmp)
+                return;
+            if (!cf.IsExec())
+                continue;
+            const bool conditional = op != CfOp::Exec && op != CfOp::ExecEnd;
+            for (uint32_t k = 0; k < cf.count(); k++)
+            {
+                const uint32_t at = cf.address() + k;
+                if ((at + 1) * 3 > shader.words.size())
+                    return;
+                const uint32_t* w = &shader.words[at * 3];
+                if ((cf.sequence() >> (2 * k)) & 1)
+                {
+                    const Fetch f = DecodeFetch(w);
+                    if (f.opcode == 0)
+                    {
+                        if (!f.isMini)
+                        {
+                            const int i = regs[f.src & 63][f.srcSwizzle & 3];
+                            index = i == kUnknown ? kUnknown : op1(uint8_t(f.roundIndex ? ReachRound : ReachFloor), i);
+                            stride = f.stride;
+                            constIndex = f.constIndex;
+                        }
+                        // (An index from fetched data: that constant is copied in full, ~0u.)
+                        reach.push_back({ constIndex, stride, f.offset, index == kUnknown ? ~0u : uint32_t(index) });
+                    }
+                    // The fetched components are data.
+                    for (int c = 0; c < 4; c++)
+                        if (((f.destSwizzle >> (3 * c)) & 7) != 7)
+                            regs[f.dest & 63][c] = kUnknown;
+                    continue;
+                }
+                const Alu a = DecodeAlu(w);
+                // (Bit 6: the vector destination's relative flag.)
+                if (!a.exportData && ((((w[0] >> 6) & 1) && a.vectorMask) || (a.scalarDestRelative && a.scalarMask)))
+                    return;
+                int v[4] = { kUnknown, kUnknown, kUnknown, kUnknown };
+                if (a.vectorMask && !a.exportData && !a.vectorClamp)
+                    for (int c = 0; c < 4; c++)
+                    {
+                        if (!((a.vectorMask >> c) & 1))
+                            continue;
+                        switch (a.vectorOp)
+                        {
+                        case 0: v[c] = op2(ReachAdd, src(a.src[0], c), src(a.src[1], c)); break;
+                        case 1: v[c] = op2(ReachMul, src(a.src[0], c), src(a.src[1], c)); break;
+                        case 2: case 29: v[c] = op2(ReachMax, src(a.src[0], c), src(a.src[1], c)); break;
+                        case 3: v[c] = op2(ReachMin, src(a.src[0], c), src(a.src[1], c)); break;
+                        case 9: v[c] = op1(ReachTrunc, src(a.src[0], c)); break;
+                        case 10: v[c] = op1(ReachFloor, src(a.src[0], c)); break;
+                        case 11: v[c] = op2(ReachAdd, op2(ReachMul, src(a.src[0], c), src(a.src[1], c)), src(a.src[2], c)); break;
+                        default: break;
+                        }
+                    }
+                int s = kUnknown;
+                if (a.scalarOp == 50)
+                    s = ps;
+                else if (!a.scalarClamp)
+                {
+                    const int A = src(a.src[2], 3), B = src(a.src[2], 0);
+                    switch (a.scalarOp)
+                    {
+                    case 0: s = op2(ReachAdd, A, B); break;
+                    case 1: s = op2(ReachAdd, A, ps); break;
+                    case 2: s = op2(ReachMul, A, B); break;
+                    case 3: case 4: s = op2(ReachMul, A, ps); break;
+                    case 5: s = op2(ReachMax, A, B); break;
+                    case 6: s = op2(ReachMin, A, B); break;
+                    case 12: s = op1(ReachTrunc, A); break;
+                    case 13: s = op1(ReachFloor, A); break;
+                    case 25: s = op2(ReachAdd, A, op1(ReachNeg, B)); break;
+                    case 26: s = op2(ReachAdd, A, op1(ReachNeg, ps)); break;
+                    case 42: case 43: case 44: case 45: case 46: case 47:
+                    {
+                        // (As ScalarCode: the constant's component W of src3's swizzle, the temp spread over
+                        // the opcode and swizzle bits, the negate on both unless REGPU_SC_NEG says otherwise.)
+                        static const bool scNeg = getenv("REGPU_SC_NEG") != nullptr;
+                        if (scNeg)
+                            break;
+                        const uint32_t temp = (a.scalarOp & 1) | (uint32_t(a.src3IsTemp) << 1) | (a.src3RawSwizzle & 0x3C);
+                        int ca = add({ ReachConst, uint8_t(((a.src3RawSwizzle >> 6) + 3) & 3), 0, 0, uint16_t(a.src3RawReg & 255) });
+                        int tb = regs[temp & 63][a.src3RawSwizzle & 3];
+                        if (a.src[2].negate)
+                            ca = op1(ReachNeg, ca), tb = op1(ReachNeg, tb);
+                        s = op2(a.scalarOp <= 43 ? ReachMul : ReachAdd, ca, a.scalarOp <= 45 ? tb : op1(ReachNeg, tb));
+                        break;
+                    }
+                    default: break;
+                    }
+                }
+                if (a.predicated || conditional)
+                {
+                    // May or may not happen: what it writes is unknown.
+                    for (int c = 0; c < 4; c++)
+                        v[c] = kUnknown;
+                    s = kUnknown;
+                }
+                ps = s;
+                if (a.exportData)
+                    continue;
+                for (int c = 0; c < 4; c++)
+                    if ((a.vectorMask >> c) & 1)
+                        regs[a.vectorDest & 63][c] = v[c];
+                for (int c = 0; c < 4; c++)
+                    if ((a.scalarMask >> c) & 1)
+                        regs[a.scalarDest & 63][c] = s;
+            }
+            if (cf.IsEnd())
+                break;
+        }
+        result.reachNodes = std::move(nodes);
+        result.vertexFetchReach = std::move(reach);
+    }
+
     void EmitProgram()
     {
         ScanFetchIndex();
+        static const bool noReach = getenv("REGPU_NO_VERTEX_REACH") != nullptr;
+        if (!noReach)
+            ScanVertexReach();
         bool linear = true, loops = false;
         for (const Cf& cf : shader.cf)
         {
@@ -951,6 +1160,7 @@ struct Emitter
             case CfOp::CondExecPredCleanEnd:
             {
                 char cond[96];
+                result.readsBools = true;
                 snprintf(cond, sizeof(cond), "if (BoolConstant(%s, %u) == %s)", pixel ? "pb" : "vb", (cf.hi >> 2) & 0xFF,
                     cf.condition() ? "true" : "false");
                 Line(std::string(cond) + " {");
@@ -977,8 +1187,11 @@ struct Emitter
                 else if ((cf.lo >> 14) & 1)
                     cond = cf.condition() ? "p" : "!p";
                 else
+                {
+                    result.readsBools = true;
                     cond = std::string("BoolConstant(") + (pixel ? "pb" : "vb") + ", " + std::to_string((cf.hi >> 2) & 0xFF) + ") == " +
                         (cf.condition() ? "true" : "false");
+                }
                 Line("cfpc = (" + cond + ") ? " + std::to_string(target) + "u : " + next + "u;");
                 if (!forward)
                     Line("continue;");
@@ -991,6 +1204,7 @@ struct Emitter
             case CfOp::LoopStart:
             {
                 const uint32_t target = cf.lo & 0x1FFF, id = (cf.lo >> 16) & 0x1F;
+                result.readsLoops = true;
                 const std::string k = std::string(pixel ? "pl" : "vl") + "[" + std::to_string(id >> 2) + "][" + std::to_string(id & 3) + "]";
                 Line("{ uint lk = " + k + "; uint d = min(loopDepth, 3u); loopSaved[d] = aL; loopCount[d] = lk & 0xFFu;");
                 if (!((cf.lo >> 13) & 1))
@@ -1002,6 +1216,7 @@ struct Emitter
             case CfOp::LoopEnd:
             {
                 const uint32_t target = cf.lo & 0x1FFF, id = (cf.lo >> 16) & 0x1F;
+                result.readsLoops = true;
                 const std::string k = std::string(pixel ? "pl" : "vl") + "[" + std::to_string(id >> 2) + "][" + std::to_string(id & 3) + "]";
                 std::string brk = "false";
                 if ((cf.lo >> 21) & 1)
@@ -1021,8 +1236,11 @@ struct Emitter
                 else if ((cf.lo >> 14) & 1)
                     cond = cf.condition() ? "p" : "!p";
                 else
+                {
+                    result.readsBools = true;
                     cond = std::string("BoolConstant(") + (pixel ? "pb" : "vb") + ", " + std::to_string((cf.hi >> 2) & 0xFF) + ") == " +
                         (cf.condition() ? "true" : "false");
+                }
                 Line("if ((" + cond + ") && callDepth < 4) { callRet[callDepth++] = " + std::to_string(i + 1) + "u; cfpc = " +
                     std::to_string(target) + "u; continue; }");
                 break;
@@ -1061,6 +1279,17 @@ struct Emitter
 void Replace(std::string& h, const char* from, const std::string& to, bool all = false)
 {
     const std::string f = from;
+    // (A patch whose anchor is gone, after a change to the translator, would only show as a broken picture: say so. Not the
+    // main functions, which differ by stage, nor a vertex shader's own lines in a pixel shader.)
+    const bool shared = f.find("vwide") != std::string::npos || f.find("pcoord") != std::string::npos || f.find("tbias") != std::string::npos;
+    if (h.find(f) == std::string::npos && f.find("main(") == std::string::npos && (shared || h.find("VSOut main(") != std::string::npos))
+    {
+        static std::set<std::string> told;
+        static std::mutex lock;
+        std::lock_guard guard(lock);
+        if (told.insert(f).second)
+            Log("vr: shader patch: no \"%s\"", f.c_str());
+    }
     for (size_t at = 0; (at = h.find(f, at)) != std::string::npos; at += to.size())
     {
         h.replace(at, f.size(), to);
@@ -1076,8 +1305,8 @@ void VrPatch(std::string& h)
         "    float4 veye[8];  // the eyes' matrices (rows), for perspective geometry\n"
         "    float4 vhud[8];  // the HUD box's, for flat geometry\n"
         "    float4 vclip;    // the HUD draw's scissor in its own clip space: left, right, bottom, top\n};");
-    Replace(h, "    float2 pcoord : TEXCOORD16; // point sprite coordinate\n};",
-        "    float2 pcoord : TEXCOORD16; // point sprite coordinate\n"
+    Replace(h, "    float3 pcoord : TEXCOORD16; // point sprite coordinate; z the wide squeeze (below)\n};",
+        "    float3 pcoord : TEXCOORD16; // point sprite coordinate; z the wide squeeze (below)\n"
         "    nointerpolation uint vrEye : TEXCOORD17;\n"
         "    uint vrLayer : SV_RenderTargetArrayIndex;\n"
         "    float4 vrClip : SV_ClipDistance0;\n};\n"
@@ -1186,13 +1415,16 @@ float4 TFetch2D(uint slot, float3 coord, bool denorm, float bias, float2 texel)
         return TFetch(slot, coord, denorm, false, bias, texel);
     const uint info = tinfo[slot].x;
     float2 uv = coord.xy;
+//PLAIN
     const float2 texelSize = float2(max(tinfo[slot].yz & 0xFFFFu, uint2(1, 1)));
     if (denorm) uv = (uv + texel) / texelSize;
     else uv += texel / texelSize;
+    uv = Mirror(uv, info);
     if (((info >> 16) & 1u) && any(uv < 0.0 || uv > 1.0))
         return ((info >> 17) & 1u) ? float4(1, 1, 1, 1) : float4(0, 0, 0, 0);
     if ((info >> 18) & 1u) uv.x = clamp(uv.x, 0.5 / texelSize.x, 1.0 - 0.5 / texelSize.x);
     if ((info >> 19) & 1u) uv.y = clamp(uv.y, 0.5 / texelSize.y, 1.0 - 0.5 / texelSize.y);
+    if ((info >> 14) & 1u) uv.x = 0.5 + (uv.x - 0.5) * gWideSqueeze;
     if (tbias[slot].z > 0.0) uv *= tbias[slot].zw;
     // Sampler index: the filter mode (1-3 its own sampler), else the anisotropy (s4-s7), else s0.
     const uint mode = info & 3u, aniso = (info >> 20) & 7u;
@@ -1220,10 +1452,27 @@ float4 TFetch2D(uint slot, float3 coord, bool denorm, float bias, float2 texel)
 }
 )";
 
+// REGPU_PLAIN_TEXTURES=1 (with REGPU_LEAN_FETCH): most textures need none of the fetch constant's extras (mirrored or
+// border modes, one axis clamped, exponent, gamma, a swizzle left to the shader, an image inside a wider one): the
+// renderer marks those (tinfo.y bit 31) and one uniform branch skips the lot.
+const char kPlainTexture[] = R"(    [branch] if (tinfo[slot].y >> 31)
+    {
+        const float2 rcpSize = 1.0 / float2(tinfo[slot].yz & 0xFFFFu);
+        const uint m = info & 3u, n = (info >> 20) & 7u;
+        return gtex[asuint(tbias[slot].y)].SampleBias(gsamp[m != 0u ? m : (n != 0u ? n + 3u : 0u)], denorm ? (uv + texel) * rcpSize : uv + texel * rcpSize, bias);
+    }
+)";
+
 std::string Preamble()
 {
     std::string h = kPreamble;
-    return LeanFetch() ? h + kLeanFetch : h;
+    if (!LeanFetch())
+        return h;
+    h += kLeanFetch;
+    const std::string mark = "//PLAIN\n";
+    const size_t at = h.find(mark);
+    h.replace(at, mark.size(), PlainTextures() ? kPlainTexture : "");
+    return h;
 }
 } // namespace
 
@@ -1232,6 +1481,12 @@ bool LeanFetch()
 {
     static const bool lean = getenv("REGPU_LEAN_FETCH") != nullptr;
     return lean;
+}
+
+bool PlainTextures()
+{
+    static const bool plain = LeanFetch() && EnvOn("REGPU_PLAIN_TEXTURES");
+    return plain;
 }
 
 bool BakedVertexFetch()
@@ -1248,10 +1503,17 @@ bool TranslateVertexFetchLayout(const Shader& shader, TranslatedShader& out)
     Emitter e{ shader, shader.pixel, {}, {}, result };
     e.layoutOnly = true;
     // The same walk as EmitProgram: control flow in order, each exec once, up to the end. (A program
-    // with subroutines runs code after the end: translated in full instead.)
+    // that runs code after the end, subroutines or blocks it jumps to: translated in full instead.)
+    size_t end = shader.cf.size();
+    for (size_t i = 0; i < shader.cf.size() && end == shader.cf.size(); i++)
+        if (shader.cf[i].IsEnd())
+            end = i;
     for (const Cf& cf : shader.cf)
-        if (cf.op() == CfOp::CondCall)
+    {
+        const CfOp op = cf.op();
+        if (op == CfOp::CondCall || ((op == CfOp::CondJmp || op == CfOp::LoopStart || op == CfOp::LoopEnd) && (cf.lo & 0x1FFF) > end))
             return false;
+    }
     for (const Cf& cf : shader.cf)
     {
         if (cf.IsExec())
@@ -1337,7 +1599,7 @@ TranslatedShader TranslateShader(const Shader& shader)
              "    float4 opts; GuestVS(vindex, opos, o, opts);\n}\n"
              "VSOut main(uint id : SV_VertexID)\n{\n"
              "    VSOut r;\n"
-             "    r.pcoord = 0;\n"
+             "    r.pcoord = float3(0, 0, 1);\n"
              "    uint e;\n"
              "    if (vte.y & 1u)\n    {\n"
              "        // Direct indices (triangle lists and restart-free strips): read the\n"
@@ -1401,7 +1663,7 @@ TranslatedShader TranslateShader(const Shader& shader)
              "            float2 d = opts.x > 0 ? opts.xx : vpoint.xy;\n"
              "            d = clamp(d, vpoint.zz, vpoint.ww);\n"
              "            float2 c = float2(corner & 1u, corner >> 1);\n"
-             "            r.pcoord = c;\n"
+             "            r.pcoord.xy = c;\n"
              "            pointOffset = (c * 2.0 - 1.0) * d * 0.5;\n"
              "        }\n"
              "        else\n"
@@ -1462,7 +1724,13 @@ TranslatedShader TranslateShader(const Shader& shader)
              "    // full-screen layers (backgrounds, fades) still span the width. Screen-space passes\n"
              "    // (no viewport transform: the title's filter and post-processing passes) are left\n"
              "    // alone: squeezing their inner vertices warped the image outside 16:9.\n"
-             "    if (flat && vwide.w > 0.5 && vwide.z < 1.0 && (vte.x & 0x30Fu) != 0x300u && abs(ndc.x) < 0.999) ndc.x *= vwide.z;\n"
+             "    // vwide.w 2: vertices past the edges are squeezed too (Host::wideSqueezeEdges: text running off the\n"
+             "    // screen, which pinned was stretched across the margin).\n"
+             "    if (flat && vwide.w > 0.5 && vwide.z < 1.0 && (vte.x & 0x30Fu) != 0x300u && (abs(ndc.x) < 0.999 || vwide.w > 1.5))\n"
+             "    {\n"
+             "        ndc.x *= vwide.z;\n"
+             "        r.pcoord.z = vwide.z;\n"
+             "    }\n"
              "    // Depth kept homogeneous (z * scale + offset * w, as Xenia does), not divided by w and multiplied\n"
              "    // back: the round trip moved geometry on the far plane (FH1's sky dome, z = w) a hair past it,\n"
              "    // where depth clipping dropped it (holes in the sky). vte.x bit 29: the old form (REGPU_OLD_DEPTH_W).\n"
@@ -1479,17 +1747,17 @@ TranslatedShader TranslateShader(const Shader& shader)
         // A shader that writes depth outputs it too (a full-screen copy restoring a scene's depth
         // into another EDRAM view, which later draws depth-test against).
         if (e.exportsDepth)
-            h += "struct PSOut { float4 c : SV_Target0; float d : SV_Depth; };\nPSOut main(VSOut input)\n{\n"
+            h += "struct PSOut { float4 c : SV_Target0; float d : SV_Depth; };\nPSOut main(VSOut input)\n{\n    gWideSqueeze = input.pcoord.z;\n"
                  "    float4 oD = float4(input.pos.z, 0, 0, 0);\n";
         else
-            h += "float4 main(VSOut input) : SV_Target0\n{\n";
+            h += "float4 main(VSOut input) : SV_Target0\n{\n    gWideSqueeze = input.pcoord.z;\n";
         // Interpolators land in r0-r15; the generated parameter in the register pinfo.y names.
         std::string inputs;
         for (uint32_t n : regs)
             decl += "    float4 r" + std::to_string(n) + (n < 16 ? " = input.o[" + std::to_string(n) + "];\n" : " = 0;\n");
         for (uint32_t n : regs)
             if (n < 16)
-                inputs += "    if (pinfo.y == " + std::to_string(n) + "u) r" + std::to_string(n) + " = float4(input.pos.xy * pinfo2.yz, input.pcoord);\n";
+                inputs += "    if (pinfo.y == " + std::to_string(n) + "u) r" + std::to_string(n) + " = float4(((pinfo.z & 65536u) ? floor(input.pos.xy) : input.pos.xy) * pinfo2.yz, input.pcoord.xy);\n";
         h += decl +
              "    float4 oC[4]; [unroll] for (int k = 0; k < 4; k++) oC[k] = 0;\n"
              "    float ps = 0, regLod = 0; bool p = false; int a0 = 0, aL = 0;\n" + inputs;
@@ -1509,6 +1777,8 @@ TranslatedShader TranslateShader(const Shader& shader)
              "    if (pinfo.z & 32u) oC[0].a = round(saturate(oC[0].a) * 3.0) / 3.0; // 2-bit alpha surface (k_2_10_10_10_FLOAT)\n"
              "    if (pinfo2.w > 0.0) oC[0].rgb = clamp(oC[0].rgb, 0.0, pinfo2.w); // 7e3 target range\n"
              "    else if (pinfo2.w < 0.0) oC[0] = saturate(oC[0]); // fixed-point target\n"
+             "    if (pinfo.z & 0x20000u) oC[0].rgb *= oC[0].a; // min / max blend, SRC_ALPHA source factor (renderer.cpp), colour first\n"
+             "    if (pinfo.z & 0x40000u) oC[0].a *= oC[0].a;\n"
              + std::string(e.exportsDepth ? "    PSOut o; o.c = oC[0]; o.d = saturate(oD.x); return o;\n}\n" : "    return oC[0];\n}\n");
     }
     // The colour exports as separate variables, not an array (from the FM4 port): fxc declares a local

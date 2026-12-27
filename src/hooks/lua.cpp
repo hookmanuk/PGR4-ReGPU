@@ -131,15 +131,45 @@ void PatchUiStrings(uint8_t* data, uint32_t size)
     ReplaceText(data, size, "EXIT DEMO", "QUIT GAME");
     ReplaceText(data, size, "Quit the PGR 4 Demo", "Close PGR 4");
     // Options > Graphics is the PC's resolution and anti-aliasing (graphics_menu.cpp).
-    ReplaceText(data, size, "Adjust your TV settings to optimize PGR 4's graphical look", "Resolution, anti-aliasing and display mode");
+    ReplaceText(data, size, "Adjust your TV settings to optimize PGR 4's graphical look", "Resolution, display, filtering and frame rate");
 }
 
 // The main menu's Quit item: SetNextScreen("Quit") is caught by the script lookup below and closes the game.
+// The Xbox LIVE Marketplace item (id 7) is left out: there is no Marketplace here.
 static const char kMainMenuPatch[] = R"lua(
 local quitId = 9
+local marketplaceId = 7
+-- A second pad signs Player 2 in, and this menu greys out single player with two profiles until one signs out through
+-- the Xbox Guide, which isn't here. Player 2 just sits out.
+local function asOneProfile(f, a, b, c, d, e)
+    local numActive = Profile.NumActive
+    Profile.NumActive = function() return 1 end
+    local result = f(a, b, c, d, e)
+    Profile.NumActive = numActive
+    return result
+end
+-- Runs the menu's own code with the Marketplace item skipped: not added (nor its help text), never enabled.
+local function withoutMarketplace(f, a, b, c, d, e)
+    local addItem, addItemHelp, setActive = UIButtons.AddItem, UIButtons.AddItemHelp, UIButtons.SetMenuItemActive
+    local skipHelp = false
+    UIButtons.AddItem = function(menu, id, ...)
+        skipHelp = id == marketplaceId
+        if not skipHelp then return addItem(menu, id, ...) end
+    end
+    UIButtons.AddItemHelp = function(...)
+        if skipHelp then skipHelp = false return end
+        return addItemHelp(...)
+    end
+    UIButtons.SetMenuItemActive = function(menu, id, ...)
+        if id ~= marketplaceId then return setActive(menu, id, ...) end
+    end
+    local result = f(a, b, c, d, e)
+    UIButtons.AddItem, UIButtons.AddItemHelp, UIButtons.SetMenuItemActive = addItem, addItemHelp, setActive
+    return result
+end
 local init = Init
 function Init()
-    init()
+    withoutMarketplace(init)
     UIButtons.AddItem(GUI.menu_ID, quitId, UIText.IDS_EXIT_DEMO, false)
     UIButtons.AddItemHelp(GUI.menu_ID, UIText.IDS_EXIT_DEMO_HELP)
     GUI.sticker_types[quitId] = UIEnums.Stickers.OPTIONS
@@ -152,7 +182,11 @@ function MessageUpdate(msg, a, b, c, d)
         UIScreen.SetNextScreen("PGR4Quit")
         return false
     end
-    return update(msg, a, b, c, d)
+    return asOneProfile(update, msg, a, b, c, d)
+end
+local frameUpdate = FrameUpdate
+function FrameUpdate(a, b, c, d)
+    return withoutMarketplace(asOneProfile, frameUpdate, a, b, c, d)
 end
 )lua";
 
@@ -181,6 +215,9 @@ PPC_FUNC(sub_82508308)
     }
 }
 
+void TitleScreenReached(); // kernel/imports_xam.cpp
+void SetProfileScreens(bool on);
+
 PPC_FUNC_IMPL(__imp__sub_82508568);
 
 // Runs a named script from the loaded packages (UIEnums.lua, UISetup.lua, ...); the caller ignores failure.
@@ -189,6 +226,12 @@ PPC_FUNC(sub_82508568)
     std::string name = ctx.r4.u32 ? GuestPtr<const char>(ctx.r4.u32) : "";
     const uint32_t L = ctx.r3.u32;
     g_runningScript = name;
+    if (EndsWith(name, "Intro\\StartScreen.lua"))
+        TitleScreenReached();
+    else if (name.find("Intro\\Profile") != std::string::npos)
+        SetProfileScreens(true);
+    else if (EndsWith(name, "Intro\\MainMenu.lua"))
+        SetProfileScreens(false);
     __imp__sub_82508568(ctx, base);
     g_runningScript.clear();
     if (ctx.r3.u32 == 0 && EndsWith(name, "Intro\\MainMenu.lua"))

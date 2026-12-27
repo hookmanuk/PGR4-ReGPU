@@ -68,6 +68,7 @@ public sealed class GameSettings
     public bool Enhance { get; set; }
     public bool SkipIntro { get; set; }
     public bool LowPerformance { get; set; }
+    public bool ThreadPinning { get; set; } = true; // main thread and GPU command processor on a core each
     public int Language { get; set; } = 1;
     public int Anisotropy { get; set; } = -1; // -1 the game's own filtering
     // Racing wheels (the Controls tab): force feedback and centring spring (percent), the force reversed, the rotation
@@ -76,6 +77,17 @@ public sealed class GameSettings
     public int WheelSpring { get; set; } = 50;
     public bool WheelReverse { get; set; }
     public int WheelRotation { get; set; }
+    // Force feedback from the handling (src/physics/ffb_settings.h): on or the game's own, the on-screen steering wheel
+    // following the player's, and each effect's strength in percent of its default (0-200; the game re-reads them
+    // within a second, while it runs). FfbKeys in the order the wheel page shows them.
+    public bool FfbPhysics { get; set; } = true; // ffb_model: from the handling (default) or the game's own rumble
+    public bool SteerAnim { get; set; }
+    public bool ShifterClutch { get; set; } // the H-shifter's gears go in only with the clutch pressed
+    public bool SteerLinear { get; set; } // the front wheels turn with the input at a fixed ratio (src/hooks/steering_linear.cpp)
+    public static readonly string[] FfbKeys = ["align", "oversteer", "follow", "bike", "bumpstop", "scrub", "texture", "impact", "damping", "spring", "engine", "limiter", "shift", "rumble"];
+    public int CarRotation { get; set; } // with linear steering, degrees that steer a car lock to lock (0: the whole wheel)
+    public int BikeRotation { get; set; } // degrees of the wheel that steer a bike lock to lock (0: as cars)
+    public Dictionary<string, int> Ffb { get; set; } = FfbKeys.ToDictionary(k => k, k => k == "rumble" ? 0 : 100);
     public bool HideShaderOverlay { get; set; } = true; // on unless turned off
     public bool Vr { get; set; }           // play in the headset (OpenXR)
     public int VrScale { get; set; } = 100; // VR resolution: percent of the headset's recommended size, per side
@@ -86,7 +98,7 @@ public sealed class GameSettings
     public int RenderScale { get; set; } = 100;
     public int Sharpening { get; set; }
 
-    static readonly string[] Known = ["vr", "vr_scale", "motion_blur", "screen_shake", "profile", "resolution", "aspect", "fullscreen", "vsync", "max_fps", "msaa", "enhance", "skip_intro", "low_performance", "language", "anisotropy", "hide_shader_overlay", "upscaler", "upscale_quality", "sharpness", "wheel_strength", "wheel_spring", "wheel_reverse", "wheel_rotation"];
+    static readonly string[] Known = ["vr", "vr_scale", "motion_blur", "screen_shake", "profile", "resolution", "aspect", "fullscreen", "vsync", "max_fps", "msaa", "enhance", "skip_intro", "low_performance", "thread_pinning", "language", "anisotropy", "hide_shader_overlay", "upscaler", "upscale_quality", "sharpness", "wheel_strength", "wheel_spring", "wheel_reverse", "wheel_rotation", "ffb_mode", "ffb_model", "steer_anim", "steer_linear", "shifter_clutch", "car_rotation", "bike_rotation", .. FfbKeys.Select(k => "ffb_" + k)];
     // upscale_quality's presets (src/settings.cpp SceneScale): native, 1.5x, 1.7x, 2x and 3x per axis.
     static readonly int[] QualityScale = [100, 67, 59, 50, 33];
 
@@ -104,6 +116,16 @@ public sealed class GameSettings
                 case "wheel_spring": s.WheelSpring = int.TryParse(v, out var wp) ? wp : 50; break;
                 case "wheel_reverse": s.WheelReverse = v == "1"; break;
                 case "wheel_rotation": s.WheelRotation = int.TryParse(v, out var wr) ? wr : 0; break;
+                // ffb_model; the older ffb_mode is dropped (every save wrote ffb_mode=game while that was the default).
+                case "ffb_model": s.FfbPhysics = v != "game"; break;
+                case "steer_anim": s.SteerAnim = v == "1"; break;
+                case "steer_linear": s.SteerLinear = v == "1"; break;
+                case "shifter_clutch": s.ShifterClutch = v == "1"; break;
+                case "car_rotation": s.CarRotation = int.TryParse(v, out var cr) ? Math.Clamp(cr, 0, 3600) : 0; break;
+                case "bike_rotation": s.BikeRotation = int.TryParse(v, out var br) ? Math.Clamp(br, 0, 3600) : 0; break;
+                case var key when key.StartsWith("ffb_") && s.Ffb.ContainsKey(key[4..]):
+                    if (int.TryParse(v, out var fg)) s.Ffb[key[4..]] = Math.Clamp(fg, 0, 200);
+                    break;
                 case "hide_shader_overlay": s.HideShaderOverlay = v == "1"; break;
                 case "upscaler": upscaler = v; break;
                 case "upscale_quality": quality = int.TryParse(v, out var q) ? Math.Clamp(q, 0, 4) : 1; break;
@@ -124,6 +146,7 @@ public sealed class GameSettings
                 case "motion_blur": s.MotionBlur = v == "1"; break;
                 case "screen_shake": s.ScreenShake = v == "1"; break;
                 case "low_performance": s.LowPerformance = v == "1"; break;
+                case "thread_pinning": s.ThreadPinning = v != "0"; break;
                 case "language": s.Language = int.TryParse(v, out var l) && l > 0 ? l : 1; break;
             }
         // FSR 3 and DLSS aren't in this build: anything but fsr1 is off.
@@ -135,6 +158,20 @@ public sealed class GameSettings
         return s;
     }
 
+    /// <summary>
+    /// The wheel's settings as the Controls tab saved them (on disk). The main page never edits them but saves its whole
+    /// copy, loaded when it was last shown; without this, Play put back what it had loaded (a force feedback model
+    /// changed on the Controls tab went back to the game's own).
+    /// </summary>
+    public GameSettings WithControlsFromDisk()
+    {
+        var d = Load();
+        WheelStrength = d.WheelStrength; WheelSpring = d.WheelSpring; WheelRotation = d.WheelRotation; WheelReverse = d.WheelReverse;
+        FfbPhysics = d.FfbPhysics; SteerAnim = d.SteerAnim; SteerLinear = d.SteerLinear; ShifterClutch = d.ShifterClutch;
+        CarRotation = d.CarRotation; BikeRotation = d.BikeRotation; Ffb = d.Ffb;
+        return this;
+    }
+
     public void Save()
     {
         var keep = Read().Where(kv => !Known.Contains(kv.Key)).ToList();
@@ -142,10 +179,12 @@ public sealed class GameSettings
         var sb = new StringBuilder("# Project Gotham Racing 4 (pgr4) settings; the launcher edits this file.\n");
         sb.Append($"profile={(profile.Length > 0 ? profile : "Player")}\n");
         sb.Append($"resolution={Resolution}\naspect={Aspect}\nfullscreen={B(Fullscreen)}\nvsync={B(Vsync)}\n");
-        sb.Append($"max_fps={Math.Clamp(MaxFps, 30, 360)}\nmsaa={Msaa}\nenhance=0\nskip_intro={B(SkipIntro)}\nlow_performance={B(LowPerformance)}\nlanguage={Language}\n");
+        sb.Append($"max_fps={Math.Clamp(MaxFps, 30, 360)}\nmsaa={Msaa}\nenhance=0\nskip_intro={B(SkipIntro)}\nlow_performance={B(LowPerformance)}\nthread_pinning={B(ThreadPinning)}\nlanguage={Language}\n");
         sb.Append($"anisotropy={(Anisotropy < 0 ? -1 : Math.Clamp(Anisotropy, 0, 16))}\nhide_shader_overlay={B(HideShaderOverlay)}\n");
         sb.Append($"vr={B(Vr)}\nvr_scale={VrScale}\nmotion_blur={B(MotionBlur)}\nscreen_shake={B(ScreenShake)}\n");
         sb.Append($"wheel_strength={Math.Clamp(WheelStrength, 0, 100)}\nwheel_spring={Math.Clamp(WheelSpring, 0, 100)}\nwheel_reverse={B(WheelReverse)}\nwheel_rotation={Math.Clamp(WheelRotation, 0, 3600)}\n");
+        sb.Append($"ffb_model={(FfbPhysics ? "physics" : "game")}\nsteer_anim={B(SteerAnim)}\nsteer_linear={B(SteerLinear)}\nshifter_clutch={B(ShifterClutch)}\ncar_rotation={Math.Clamp(CarRotation, 0, 3600)}\nbike_rotation={Math.Clamp(BikeRotation, 0, 3600)}\n");
+        foreach (var k in FfbKeys) sb.Append($"ffb_{k}={Math.Clamp(Ffb.GetValueOrDefault(k, 100), 0, 200)}\n");
         // The nearest preset to the render scale; FSR 1 on below 100% or with sharpening.
         var quality = Array.IndexOf(QualityScale, QualityScale.MinBy(p => Math.Abs(p - Math.Clamp(RenderScale, 33, 100))));
         var sharp = Math.Clamp(Sharpening, 0, 100);
@@ -363,23 +402,68 @@ public static class Dlc
 
     /// <summary>Installs packages (as downloaded from Xbox Live, or backported mods): unpacked into the DLC folder the
     /// way the game reads them. Before, the package file was only copied there and the game never saw it.</summary>
-    public static (int Added, List<string> Errors) Add(IEnumerable<string> files, bool mods)
+    public static (int Added, List<string> Errors) Add(IEnumerable<string> files, bool mods, string? dlcDir = null)
     {
         if (Game.Running) throw new InvalidOperationException("Close the game first: DLC is read while it runs.");
-        Directory.CreateDirectory(Paths.Dlc);
+        dlcDir ??= Paths.Dlc;
+        Directory.CreateDirectory(dlcDir);
         int added = 0;
         var errors = new List<string>();
         foreach (var f in files.Where(File.Exists))
         {
             try
             {
-                if (KelloggsZip.TryInstall(f, Paths.Dlc)) { added++; continue; }
-                Stfs.Install(f, Paths.Dlc, mods);
+                if (KelloggsZip.TryInstall(f, dlcDir)) { added++; continue; }
+                if (f.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    added += AddFromZip(f, dlcDir, mods, errors);
+                    continue;
+                }
+                Stfs.Install(f, dlcDir, mods);
                 added++;
             }
             catch (Exception ex) { errors.Add($"{Path.GetFileName(f)}: {ex.Message}"); }
         }
         return (added, errors);
+    }
+
+    /// <summary>DLC is often shared as a zip of packages: every package inside (in any folder, or in a zip inside it) is
+    /// installed. Each is unpacked to a temporary file first, as Stfs reads a file.</summary>
+    static int AddFromZip(string file, string dlcDir, bool mods, List<string> errors, int depth = 0)
+    {
+        int added = 0, found = 0;
+        using var zip = System.IO.Compression.ZipFile.OpenRead(file);
+        foreach (var e in zip.Entries.Where(e => e.Length >= 0x1800 || e.FullName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)))
+        {
+            var label = $"{Path.GetFileName(file)} > {e.FullName}";
+            // under its own name: the installed package is named after the file
+            var tmpDir = Path.Combine(Path.GetTempPath(), "pgr4-dlc-" + Guid.NewGuid().ToString("N"));
+            var tmp = Path.Combine(tmpDir, Path.GetFileName(e.FullName));
+            try
+            {
+                Directory.CreateDirectory(tmpDir);
+                if (tmp.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (depth >= 2) continue;
+                    System.IO.Compression.ZipFileExtensions.ExtractToFile(e, tmp, true);
+                    found++;
+                    if (KelloggsZip.TryInstall(tmp, dlcDir)) { added++; continue; }
+                    added += AddFromZip(tmp, dlcDir, mods, errors, depth + 1);
+                    continue;
+                }
+                var magic = new byte[4];
+                using (var s = e.Open()) s.ReadExactly(magic);
+                if (Encoding.ASCII.GetString(magic) is not ("LIVE" or "PIRS" or "CON ")) continue;
+                found++;
+                System.IO.Compression.ZipFileExtensions.ExtractToFile(e, tmp, true);
+                Stfs.Install(tmp, dlcDir, mods);
+                added++;
+            }
+            catch (Exception ex) { errors.Add($"{label}: {ex.Message}"); }
+            finally { try { Directory.Delete(tmpDir, true); } catch { } }
+        }
+        if (found == 0 && depth == 0) errors.Add($"{Path.GetFileName(file)}: no Xbox 360 packages inside.");
+        return added;
     }
 
     /// <summary>Deletes an installed pack and its files (the Mods panel's Remove).</summary>

@@ -119,9 +119,17 @@ void GpuStart()
     // `regpuctl switch NAME 0` gives ReGPU's default.
     // REGPU_LEAN_FETCH (one sample per 2D pixel fetch, through a sampler table) is +1 fps there, the
     // race grid unchanged; REGPU_DRAW_THREAD is -7 fps on the FX, so it stays off.
-    for (const char* name : { "REGPU_DIRECT_DYNAMIC_INDICES", "REGPU_UPLOAD_SAMPLED", "REGPU_DYNAMIC_EXPIRE", "REGPU_LEAN_FETCH" })
+    // REGPU_PLAIN_TEXTURES (a texture with nothing special in its fetch constant is only sampled) and REGPU_FINITE_MUL
+    // (pixel shaders multiply plainly): 47.5 -> 55.4 fps together there at 1080p, where the GPU is the limit (=0: off).
+    for (const char* name : { "REGPU_DIRECT_DYNAMIC_INDICES", "REGPU_UPLOAD_SAMPLED", "REGPU_DYNAMIC_EXPIRE", "REGPU_LEAN_FETCH",
+                              "REGPU_PLAIN_TEXTURES", "REGPU_FINITE_MUL" })
         if (!getenv(name))
             _putenv_s(name, "1");
+    // The title presents only on a vblank, and those come at twice the frame cap: with the cap at 60, a PC just short of
+    // 60 fps was held at 40. Faster ones while it falls short (FX-8350 on four cores, 1080p main menu: 50.5 fps uncapped,
+    // 40.0 capped without this, about 50 with it). 0: off.
+    if (!getenv("REGPU_LATE_VBLANK_HZ"))
+        _putenv_s("REGPU_LATE_VBLANK_HZ", "480");
     // The command processor is PGR4's limit (one thread, ~2600 draws a frame; the game's Present waits for
     // it). Early fences let the title's frame overlap the host GPU, and draw workers translate the long
     // segments between resolves (the race scene: ~1500 draws) on three more threads, in four pieces.
@@ -147,8 +155,14 @@ void GpuStart()
         _putenv_s("REGPU_NO_FENCE_ORDER", "1");
     if (!getenv("REGPU_DRAW_WORKERS") && on(s.drawWorkers) && std::thread::hardware_concurrency() >= 6)
         _putenv_s("REGPU_DRAW_WORKERS", "3");
-    if (!getenv("REGPU_SYNC_SPLITS") && !on(s.asyncSplits))
-        _putenv_s("REGPU_SYNC_SPLITS", "1");
+    // async_splits=0 covers the splits at fences too (handed to the replay thread since 0.3.0).
+    if (!on(s.asyncSplits))
+    {
+        if (!getenv("REGPU_SYNC_SPLITS"))
+            _putenv_s("REGPU_SYNC_SPLITS", "1");
+        if (!getenv("REGPU_SYNC_FENCE_SPLITS"))
+            _putenv_s("REGPU_SYNC_FENCE_SPLITS", "1");
+    }
     // The launcher's "Hide the shader compiler box" (the first-boot screen stays).
     if (s.hideShaderOverlay && !getenv("REGPU_NO_OVERLAY"))
         _putenv_s("REGPU_NO_OVERLAY", "1");
@@ -194,6 +208,10 @@ void GpuStart()
     h.bootScreen = BootScreenCompose;
     h.rewriteShader = VrRewriteShader; // hooks/vr.cpp
     h.pipelineSeed = [] { return kPipelineSeed; };
+    // Wide outputs: the menus' text (the two pixel shaders reading the font atlas) runs off the 16:9 screen
+    // ("XBOX LIVE MARKETPLACE" on the main menu): squeezed whole, not stretched across the margin. The other
+    // 2D draws keep their vertices past the edges there (the pre-race frame's bars reach past the screen).
+    h.wideSqueezeEdges = [](uint64_t, uint64_t ps) { return ps == 0x7844a177980e12c7ull || ps == 0x21e0182ccb9bc6ecull; };
     if (getenv("PGR4_BOOTSCREEN_PREVIEW"))
         BootScreenPreview();
     regpu::Start();

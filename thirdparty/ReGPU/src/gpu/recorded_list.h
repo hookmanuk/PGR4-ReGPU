@@ -21,30 +21,15 @@
 
 #include <d3d12.h>
 
+#include "copy128.h"
+#include "no_init_allocator.h"
+
 // REGPU_PERF: calls recorded, by op (RecordedList::Op), and resource barriers in them (counted only then:
 // an atomic increment per recorded call was ~1% of the command processor).
 inline std::atomic<uint64_t> g_recordedOps[32];
 inline std::atomic<uint64_t> g_recordedBarriers{ 0 };
 inline const bool g_countRecorded = getenv("REGPU_PERF") != nullptr;
 
-// Bytes that are written right after the buffer grows: growing must not zero them first (resize's
-// value-initialisation was a memset per recorded call, ~3% of the command processor).
-template <typename T>
-struct NoInitAllocator : std::allocator<T>
-{
-    template <typename U>
-    struct rebind
-    {
-        using other = NoInitAllocator<U>;
-    };
-    NoInitAllocator() = default;
-    template <typename U>
-    NoInitAllocator(const NoInitAllocator<U>&) noexcept {}
-    template <typename U>
-    void construct(U* p) noexcept(std::is_nothrow_default_constructible_v<U>) { ::new (static_cast<void*>(p)) U; }
-    template <typename U, typename... A>
-    void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
-};
 using RecordBytes = std::vector<uint8_t, NoInitAllocator<uint8_t>>;
 // REGPU_TRACE_BARRIERS: called with each barrier call's return address (renderer.cpp counts them).
 inline void (*g_barrierSites)(void* caller, UINT n, const D3D12_RESOURCE_BARRIER* b) = nullptr;
@@ -52,6 +37,8 @@ inline void (*g_barrierSites)(void* caller, UINT n, const D3D12_RESOURCE_BARRIER
 class RecordedList
 {
 public:
+    using CallFn = void (*)(ID3D12GraphicsCommandList* real, void* ctx);
+
     // direct: call the list right away (draw workers, which run in parallel themselves).
     void Init(ID3D12GraphicsCommandList* real, bool direct = false)
     {
@@ -87,6 +74,14 @@ public:
         return m_real;
     }
 
+    // Returns once the RTV and DSV descriptors recorded so far are written (waiting for the replay only
+    // if one is still queued), for lists recorded elsewhere that use them.
+    void WaitForViews()
+    {
+        if (m_viewsReplayed.load(std::memory_order_acquire) < m_viewsPut)
+            Drain();
+    }
+
     void ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER* b)
     {
         if (g_barrierSites)
@@ -116,9 +111,9 @@ public:
     }
     void OMSetRenderTargets(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv)
     {
-        // Only the forms the renderer uses: up to two render targets (separate handles), optional depth.
-        struct A { UINT n; BOOL single, hasDsv; D3D12_CPU_DESCRIPTOR_HANDLE rtv[2], dsv; } a{ n, single, dsv != nullptr, {}, dsv ? *dsv : D3D12_CPU_DESCRIPTOR_HANDLE{} };
-        for (UINT i = 0; i < n && i < 2; i++)
+        // Only the forms the renderer uses: up to three render targets (separate handles: colour, motion and the reactive mask), optional depth.
+        struct A { UINT n; BOOL single, hasDsv; D3D12_CPU_DESCRIPTOR_HANDLE rtv[3], dsv; } a{ n, single, dsv != nullptr, {}, dsv ? *dsv : D3D12_CPU_DESCRIPTOR_HANDLE{} };
+        for (UINT i = 0; i < n && i < 3; i++)
             a.rtv[i] = rtvs[i];
         Put(kTargets, &a, sizeof(a));
     }
@@ -166,6 +161,19 @@ public:
         struct A { ID3D12Device* d; ID3D12Resource* r; D3D12_DEPTH_STENCIL_VIEW_DESC desc; D3D12_CPU_DESCRIPTOR_HANDLE h; } a{ d, r, desc, h };
         Put(kCreateDsv, &a, sizeof(a));
     }
+    // fn(real list, ctx) runs on the replay thread when the replay reaches this point (the asynchronous
+    // frame end: it closes and submits the list there). If fn closes the list, Switch must follow before
+    // anything else is recorded.
+    void Call(CallFn fn, void* ctx)
+    {
+        struct A { CallFn fn; void* ctx; } a{ fn, ctx };
+        Put(kCall, &a, sizeof(a));
+        Submit();
+    }
+
+    // Records into another list from here on, without waiting for the replay (Rebind waits).
+    void Switch(ID3D12GraphicsCommandList* next) { Put(kSwitch, &next, sizeof(next)); }
+
     // Close and Reset go straight to the real list after a drain.
     HRESULT Close() { return Real()->Close(); }
     HRESULT Reset(ID3D12CommandAllocator* a, ID3D12PipelineState* p) { return Real()->Reset(a, p); }
@@ -175,7 +183,7 @@ private:
     {
         kBarrier, kCopyTexture, kRootSignature, kTable, kCbv, kRoot32, kTargets, kPipeline, kViewports, kScissors, kStencilRef, kBlendFactor,
         kTopology, kHeaps, kDraw, kEndQuery, kResolveQuery, kClearRtv, kClearDsv, kCreateRtv, kCreateDsv, kDrawIndexed, kIndexBuffer, kCopyBuffer,
-        kComputeRootSignature, kComputeTable, kComputeRoot32, kDispatch, kBeginQuery, kHandOff
+        kComputeRootSignature, kComputeTable, kComputeRoot32, kDispatch, kBeginQuery, kHandOff, kCall, kSwitch
     };
     static constexpr size_t kChunk = 64 << 10;
 
@@ -186,6 +194,8 @@ private:
     std::condition_variable m_work, m_idle;
     std::deque<RecordBytes> m_queue, m_spare;
     bool m_busy = false;
+    uint64_t m_viewsPut = 0; // views recorded (by the recording thread) and replayed (WaitForViews)
+    std::atomic<uint64_t> m_viewsReplayed{ 0 };
 
     void Put(Op op, const void* a, size_t na, const void* b = nullptr, size_t nb = 0)
     {
@@ -195,18 +205,30 @@ private:
                 g_recordedBarriers.fetch_add(*static_cast<const UINT*>(a), std::memory_order_relaxed);
             g_recordedOps[op].fetch_add(1, std::memory_order_relaxed);
         }
+        if (op == kCreateRtv || op == kCreateDsv)
+            m_viewsPut++;
         const size_t at = m_current.size();
         const uint32_t header[2] = { op, uint32_t((na + nb + 7) & ~size_t(7)) }; // 8-byte aligned commands
         m_current.resize(at + sizeof(header) + header[1]);
         uint8_t* p = m_current.data() + at;
         memcpy(p, header, sizeof(header));
-        memcpy(p + sizeof(header), a, na);
+        HotCopy(p + sizeof(header), a, na);
         if (nb)
-            memcpy(p + sizeof(header) + na, b, nb);
+            HotCopy(p + sizeof(header) + na, b, nb);
         if (m_direct)
         {
             Replay(m_current.data(), m_current.size());
             m_current.clear();
+        }
+        else if (op == kCreateRtv || op == kCreateDsv)
+        {
+            // Hands what precedes a new view to the replay thread at once: views come with a new render
+            // target, ahead of the main pass's draws and the drain before its parallel pieces (PGR4 on an
+            // FX-8350: 52.8 -> 54.8 fps parked). REGPU_NO_VIEW_SUBMIT=1: at the chunk size only (A/B).
+            static const bool noViewSubmit = getenv("REGPU_NO_VIEW_SUBMIT") != nullptr;
+            if (noViewSubmit && m_current.size() < kChunk)
+                return;
+            Submit();
         }
         else if (m_current.size() >= kChunk)
             Submit();
@@ -307,7 +329,7 @@ private:
             }
             case kTargets:
             {
-                struct A { UINT n; BOOL single, hasDsv; D3D12_CPU_DESCRIPTOR_HANDLE rtv[2], dsv; };
+                struct A { UINT n; BOOL single, hasDsv; D3D12_CPU_DESCRIPTOR_HANDLE rtv[3], dsv; };
                 const A& c = At<A>(a);
                 l->OMSetRenderTargets(c.n, c.n ? c.rtv : nullptr, c.single, c.hasDsv ? &c.dsv : nullptr);
                 break;
@@ -319,6 +341,14 @@ private:
             case kBlendFactor: l->OMSetBlendFactor(reinterpret_cast<const FLOAT*>(a)); break;
             case kTopology: l->IASetPrimitiveTopology(At<D3D12_PRIMITIVE_TOPOLOGY>(a)); break;
             case kHeaps: l->SetDescriptorHeaps(At<UINT>(a), reinterpret_cast<ID3D12DescriptorHeap* const*>(a + sizeof(UINT))); break;
+            case kCall:
+            {
+                struct A { CallFn fn; void* ctx; };
+                const A h = At<A>(a);
+                h.fn(l, h.ctx);
+                break;
+            }
+            case kSwitch: l = m_real = At<ID3D12GraphicsCommandList*>(a); break;
             case kDraw:
             {
                 const UINT* d = reinterpret_cast<const UINT*>(a);
@@ -399,6 +429,7 @@ private:
                 struct A { ID3D12Device* d; ID3D12Resource* r; D3D12_CPU_DESCRIPTOR_HANDLE h; };
                 const A& c = At<A>(a);
                 c.d->CreateRenderTargetView(c.r, nullptr, c.h);
+                m_viewsReplayed.fetch_add(1, std::memory_order_release);
                 break;
             }
             case kCreateDsv:
@@ -406,6 +437,7 @@ private:
                 struct A { ID3D12Device* d; ID3D12Resource* r; D3D12_DEPTH_STENCIL_VIEW_DESC desc; D3D12_CPU_DESCRIPTOR_HANDLE h; };
                 const A& c = At<A>(a);
                 c.d->CreateDepthStencilView(c.r, &c.desc, c.h);
+                m_viewsReplayed.fetch_add(1, std::memory_order_release);
                 break;
             }
             case kClearDsv:

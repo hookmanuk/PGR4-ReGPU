@@ -183,17 +183,15 @@ PPC_FUNC(sub_822C0638)
 
 PPC_FUNC_IMPL(__imp__sub_822C2410);
 
-// sub_822C2410(camera, out): the camera's projection, with the aspect (camera+8 / camera+12) x camera+440.
-PPC_FUNC(sub_822C2410)
+// sub_822C2410(camera, out): the camera's projection, with the aspect (camera+8 / camera+12) x camera+440. Hooked in
+// hooks/camera_aspect.cpp (ultrawide), which asks here first; false: not a camera the headset shapes.
+bool VrCameraProjection(PPCContext& ctx, uint8_t* base)
 {
     float across, down;
     const uint32_t camera = ctx.r3.u32;
     const int32_t w = int32_t(LoadBE32(camera + 8)), h = int32_t(LoadBE32(camera + 12));
     if (!ShapedCamera(camera) || !regpu::VrEyeReach(across, down) || w <= 0 || h <= 0)
-    {
-        __imp__sub_822C2410(ctx, base);
-        return;
-    }
+        return false;
     const uint32_t saved = LoadBE32(camera + 440);
     const float scale = (across / down) * float(h) / float(w);
     uint32_t bits;
@@ -201,4 +199,5 @@ PPC_FUNC(sub_822C2410)
     StoreBE32(camera + 440, bits);
     __imp__sub_822C2410(ctx, base);
     StoreBE32(camera + 440, saved);
+    return true;
 }

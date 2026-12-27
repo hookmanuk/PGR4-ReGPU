@@ -35,6 +35,10 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+// getenv is a linear, case-insensitive search of the environment, and debugging switches are read with it on
+// every draw: on an RTX 5090 a 1080p race went from 70 to 162 fps with the lookups cached (fast_env.h).
+#include "fast_env.h"
+#define getenv(name) FastEnv(name)
 #include "gpu/hlsl.h"
 #include "gpu/dlss.h"
 #include "gpu/fsr3.h"
@@ -44,6 +48,7 @@
 #include "fsr1_cs.h"
 #include <DirectXPackedVector.h>
 #include "live_switch.h"
+#include "copy128.h"
 #include "settings.h"
 #include "gpu/regs.h"
 #include "gpu/texture.h"
@@ -104,22 +109,48 @@ float g_sceneScale = 1.0f;
 bool g_scenePhase = false;
 // A temporal upscaler this frame: the scene's main view draws with motion vectors and jitter.
 bool g_temporal = false;
+// What reaches the temporal upscaler's motion and depth paths, summed and logged once a second while
+// REGPU_TEMPORAL_STATS is on (BeginTemporalFrame): which of the conditions for a draw's motion vectors and
+// for the scene's depth copy holds, and how often (from the FM4 and FM2 ports).
+struct TemporalStats
+{
+    std::atomic<uint32_t> frames{ 0 }, draws{ 0 }, edram4{ 0 }, widePass{ 0 }, wantMotion{ 0 }, shaderMissing{ 0 }, shaderNotReady{ 0 }, noPipeline{ 0 },
+        motion{ 0 }, known{ 0 }, resolves{ 0 }, resolveFullWidth{ 0 }, sceneDone{ 0 }, evaluated{ 0 }, depthCopies{ 0 }, depthNoTarget{ 0 }, depthEmpty{ 0 }, cuts{ 0 },
+        cutSamples{ 0 }, cutHits{ 0 };
+} g_tstat;
 struct Upscale
 {
     bool tried = false, ready = false;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> easu, rcas, depthCopy, gamma, enhance;
+    ComPtr<ID3D12PipelineState> easu, rcas, depthCopy, gamma, enhance, view;
+    // This frame's motion and depth were handed to the upscaler, at this render size (ViewFrontBuffer).
+    bool viewValid = false;
+    uint32_t viewWidth = 0, viewHeight = 0;
     ComPtr<ID3D12Resource> dlaaOut; // DLAA output (scene size), copied back into the scene image
     ComPtr<ID3D12Resource> depth; // temporal: the scene's depth as R32 (render size, top left)
     ComPtr<ID3D12Resource> temp; // EASU output (RGBA16F)
     uint32_t tempWidth = 0, tempHeight = 0;
     bool switchedThisFrame = false;
     uint64_t retryFrame = 0; // after a frame with no scene to upscale (menus): native until then
+    // Temporal upscalers only run on frames with a 3D scene of their own: one whose first full-screen colour
+    // resolve is not the front buffer. A title that draws a screen (a menu, a showroom) straight into the
+    // front buffer, HUD and all, has no separate scene to reconstruct, and that frame stays at full size.
+    // fullResolveBase: this frame's first full-screen colour resolve; sceneOk: last frame had such a scene,
+    // so this one may use the scene phase (decided at each swap, from the FM2 port).
+    // REGPU_TEMPORAL_ANY_FRAME=1: every frame tries, as before.
+    uint32_t fullResolveBase = ~0u;
+    bool sceneOk = false;
     // Temporal upscalers: the motion target (RG16F, output size; UV offsets to last frame),
     // this frame's jitter (pixels and NDC) and the scene's render size.
     ComPtr<ID3D12Resource> motion;
     ComPtr<ID3D12DescriptorHeap> motionRtvHeap;
     D3D12_CPU_DESCRIPTOR_HANDLE motionRtv{};
+    // The reactive mask for FSR 3/4 (R8, output size, the motion pipelines' third target): blended draws that
+    // were not found in last frame (dynamic geometry: smoke, dust, sparks, particles) write how much they
+    // cover; opaque draws leave it alone. The upscaler then trusts the new frame there instead of smearing
+    // its history: those draws have no motion of their own.
+    ComPtr<ID3D12Resource> reactive;
+    D3D12_CPU_DESCRIPTOR_HANDLE reactiveRtv{};
     float jitterPx[2] = {}, jitterNdc[2] = {};
     uint32_t renderWidth = 0, renderHeight = 0;
     bool reset = true; // no usable history (first frame, after menus)
@@ -129,7 +160,14 @@ struct Upscale
     {
         uint32_t frame = 0;                    // the temporal frame that last drew it
         D3D12_GPU_VIRTUAL_ADDRESS address[2]{}; // its vertex constants in that frame's ring, by frame parity
+        float first[16]{};                      // its c0-c3 that frame (camera cut detection; set for sampled draws)
+        uint32_t firstFrame = 0;
     };
+    // Camera cuts: the frame's first draws with motion compare their c0-c3 (a transform, in most scene
+    // shaders) with last frame's; when most of them turned a long way at once the view was cut, and the
+    // upscaler drops its history (EvaluateTemporal). cutSamples/cutHits count this frame's comparisons.
+    uint32_t cutSamples = 0, cutHits = 0;
+    bool cut = false;
     std::unordered_map<uint64_t, DrawConstants> constants;
     std::unordered_map<uint64_t, uint32_t> occurrences;
     uint32_t constantsFrame = 0;
@@ -239,22 +277,48 @@ uint32_t SurfaceRows()
     return rows;
 }
 float VrSmallScale();
+// The whole-number scale a tall pass is drawn at (IntegerTallScale): the output's scale rounded up.
+// The host surfaces are made large enough for it (at 1080p, 2x: as large as 1440p's).
+uint32_t TallScaleRoom() { return std::max<uint32_t>(1, (OutputHeight() + kHeight - 1) / kHeight); }
+uint32_t SurfaceWidth() { return vr::Enabled() ? OutputWidth() : std::max(OutputWidth(), TallScaleRoom() * kWidth); }
 uint32_t SurfaceHeight()
 {
     if (vr::Enabled())
         return std::max(OutputHeight(), uint32_t(std::ceil(float(SurfaceRows()) * VrSmallScale())));
-    return uint32_t((uint64_t(OutputHeight()) * SurfaceRows() + kHeight - 1) / kHeight);
+    return std::max(uint32_t((uint64_t(OutputHeight()) * SurfaceRows() + kHeight - 1) / kHeight), TallScaleRoom() * SurfaceRows());
+}
+
+// A tall pass (a shadow atlas) is drawn at a whole number of host texels per guest texel: titles move
+// a shadow projection in steps of one guest texel to hold it still, and at a fractional scale (1.5 at
+// 1080p) each step put the host texel grid at another phase, so alpha-tested edges (FH1's tree
+// leaves) rasterised differently every frame and their shadows shimmered, more while moving. Rounded
+// up when the surfaces hold it (rounded down to 1x at 1080p the near shadows still shimmered a little
+// and distant ones more, at the console's own resolution), else down.
+// REGPU_FRACTIONAL_TALL_SCALE=1: the output's scale as before (A/B).
+float IntegerTallScale(float passScale)
+{
+    static LiveSwitch fractional("REGPU_FRACTIONAL_TALL_SCALE");
+    if (vr::Enabled() || fractional || BigPassSize() || PassHeight() <= kHeight)
+        return passScale;
+    const float total = float(OutputHeight()) / float(kHeight) * g_sceneScale * passScale;
+    if (total <= 1.0f)
+        return passScale;
+    const uint32_t pitch = gpureg::Get(0x2000 /* RB_SURFACE_INFO */) & 0x3FFF;
+    const float up = std::ceil(total - 1e-3f);
+    const bool fits = up * float(PassHeight()) <= float(SurfaceHeight()) && up * float(pitch) <= float(SurfaceWidth());
+    return passScale * (fits ? up : std::floor(total + 1e-3f)) / total;
 }
 
 float PassScale()
 {
     // (Asked for every scaled coordinate: memoised on what it depends on.)
-    struct Memo { uint32_t surface = ~0u, color = ~0u, generation = ~0u, tallInfo = ~0u, tallHeight = ~0u; float result = 1; };
+    struct Memo { uint32_t surface = ~0u, color = ~0u, generation = ~0u, tallInfo = ~0u, tallHeight = ~0u, output = ~0u; float scene = -1; float result = 1; };
     thread_local Memo memo;
     const uint32_t surface = gpureg::Get(0x2000), color = gpureg::Get(0x2001) & 0xFFF, generation = g_nativeMsaaGeneration.load(std::memory_order_relaxed);
-    if (surface != memo.surface || color != memo.color || generation != memo.generation || g_tallInfo != memo.tallInfo || g_tallHeight != memo.tallHeight)
-        memo = { surface, color, generation, g_tallInfo, g_tallHeight,
-            std::min(float(kWidth) / float(PassWidth()), float(SurfaceRows()) / float(PassHeight())) };
+    if (surface != memo.surface || color != memo.color || generation != memo.generation || g_tallInfo != memo.tallInfo || g_tallHeight != memo.tallHeight ||
+        OutputHeight() != memo.output || g_sceneScale != memo.scene)
+        memo = { surface, color, generation, g_tallInfo, g_tallHeight, OutputHeight(), g_sceneScale,
+            IntegerTallScale(std::min(float(kWidth) / float(PassWidth()), float(SurfaceRows()) / float(PassHeight()))) };
     return memo.result;
 }
 bool WidePass()
@@ -280,6 +344,7 @@ float ScaleY()
     return float(OutputHeight()) / float(kHeight) * g_sceneScale * PassScale();
 }
 float ScaleWide() { return float(OutputWidth()) / float(kWidth) * g_sceneScale * PassScale(); }
+bool KeepResolveWide() { static LiveSwitch keep("REGPU_WIDE_KEEP_RESOLVE"); return keep; } // (see DrawImpl's vwide)
 float ScaleX() { return WidePass() ? ScaleWide() : ScaleY(); }
 LONG HostX(LONG v) { return LONG(std::lround(double(v) * ScaleX())); }
 LONG HostY(LONG v) { return LONG(std::lround(double(v) * ScaleY())); }
@@ -311,6 +376,7 @@ UINT64 kRingSize = 64ull << 20;
 // at its next start (its GPU work done), so only that one frame drops draws.
 constexpr UINT64 kRingMax = 2048ull << 20;
 std::atomic<UINT64> g_ringWant{ 0 };
+std::atomic<uint64_t> g_ringEpoch{ 1 }; // bumped at every ring reset: the threads' chunks of it (RingAlloc) are stale
 UINT64 g_ringPeak = 0;
 constexpr UINT kDescriptorsPerFrame = 8192; // per frame: ring + guest memory views, then resolve-blit views
 constexpr UINT kBindless = 1u << 16;      // permanent texture descriptors (0 null 2D, 1 null cube)
@@ -324,13 +390,6 @@ uint32_t g_msaa = 1;
 constexpr uint32_t RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002;
 // Buffers that change (UI quads, particles) are all under 3 KB (REGPU_TRACE_MIDSIZE); REGPU_DIRECT_FETCH_KB
 // overrides. (16 KB while fences were written at record time; since they wait for the host GPU, 4 KB.)
-// VR: vertex data in video memory (see VideoNeeds). REGPU_NO_VIDEO_VERTICES=1: read across PCIe from guest memory, as before.
-ComPtr<ID3D12Resource> g_videoShadow;
-constexpr uint32_t kVideoPageBits = 12, kVideoBlock = 256;
-extern std::vector<std::vector<struct VideoKey*>> g_videoPages;
-extern uint8_t* g_videoMirror;
-void VideoNeeds(uint32_t offset, uint32_t bytes, bool always);
-void VideoChanged(uint32_t offset, uint32_t bytes);
 constexpr uint32_t kDirectFetchBytes = 4 * 1024;
 constexpr uint32_t kEarlyFenceDirectFetchBytes = 16 * 1024; // with RendererEarlyFences
 
@@ -377,9 +436,8 @@ struct CompiledShader
     TranslatedShader info;
     const CompiledShader* hlslSource = nullptr; // canonical variants: the shader whose code (and HLSL) this reuses
     mutable const CompiledShader* motion = nullptr; // its motion-vector variant, once looked up
-    mutable const CompiledShader* early = nullptr; // its early-depth variant (EarlyDepthShader), once looked up
-    mutable bool earlyLooked = false;
     mutable int readsCarView = -1; // VR: reads c20-c23, as the cars' shaders do (VrSeatLock); -1: not looked yet
+    mutable const CompiledShader* noKill = nullptr; // pixel shaders: the variant without the alpha test (NoKillVariantOf)
     uint32_t tag = 0; // the game's mark for this shader (Host::rewriteShader), passed to Host::onDraw
     bool IsReady() const { return state.load(std::memory_order_acquire) == Ready; }
 };
@@ -439,6 +497,7 @@ struct ResolvedTexture
     bool stale = false;
     uint32_t guestBpp = 4; // bytes per pixel of the guest image: the hash covers only its memory
     uint32_t guestFormat = 0; // the copy's destination format (RB_COPY_DEST_INFO bits 7-12)
+    bool plain8888 = false; // copied from a k_8_8_8_8 surface to a k_8_8_8_8 image: its bytes aren't gamma (see the gamma-signed fetches)
     // The title resolves differently sized images (bloom chain) to one address within a
     // frame: keep earlier sizes here and swap them in rather than recreating them.
     std::vector<ResolvedTexture> spares;
@@ -463,6 +522,12 @@ struct FrameResources
     uint8_t* ringCpu = nullptr;
     UINT64 ringSize = 0; // this slot's ring (grows, see RingAlloc)
     std::atomic<UINT64> ringUsed{ 0 }; // draw workers allocate concurrently
+    // REGPU_GPU_UPLOAD_RING (live, from FM3-ReGPU via FM2): the same ring in a GPU upload heap (VRAM the CPU writes
+    // through resizable BAR), swapped with `ring` at the frame start; made only when the device reports GPU upload heaps.
+    ComPtr<ID3D12Resource> ringAlt;
+    uint8_t* ringAltCpu = nullptr;
+    UINT64 ringAltSize = 0;
+    bool ringInVram = false;
     // Guest ranges already uploaded this frame: (address << 32 | bytes) -> (offset, sample hash).
     std::unordered_map<uint64_t, std::pair<UINT64, uint64_t>> uploads;
     UINT descriptorBase = 0;
@@ -482,13 +547,19 @@ thread_local CompilingNow g_compiling{};
 
 // Pipelines whose compile crashed the driver (FM4 port: AMD's amdxc64 faults on a few): written by
 // RendererLogCrashContext (the port's crash handler, through regpu::LogCrashContext) to regpu-bad-pipelines.txt
-// and refused on the next start, so a draw using one is dropped instead of killing the game.
+// and refused on the next start, so a draw using one is dropped instead of killing the game. The file is in
+// Config::userDir (the path is made on the first pipeline, so the crash handler doesn't allocate).
 const char* const kBadPipelinesFile = "regpu-bad-pipelines.txt";
+const std::wstring& BadPipelinesPath()
+{
+    static const std::wstring path = (regpu::GetConfig().userDir / kBadPipelinesFile).wstring();
+    return path;
+}
 bool PipelineIsPoisoned(uint64_t vs, uint64_t ps)
 {
     static const std::set<std::pair<uint64_t, uint64_t>> bad = [] {
         std::set<std::pair<uint64_t, uint64_t>> out;
-        if (FILE* f = fopen(kBadPipelinesFile, "r"))
+        if (FILE* f = _wfopen(BadPipelinesPath().c_str(), L"r"))
         {
             unsigned long long v, p;
             while (fscanf(f, "%llx %llx", &v, &p) == 2)
@@ -726,12 +797,24 @@ namespace
 
 // Shared caches used by draws on several threads (see DrawContext).
 std::recursive_mutex g_shaderMutex;  // shaders, pipelines, the compiler's maps
-std::recursive_mutex g_textureMutex; // textures, cubes, mip chains, bindless, texture memory, index arena
+std::recursive_mutex g_textureMutex; // textures, cubes, mip chains, bindless, texture memory (index arena: GetIndexBuffer's own)
 uint32_t g_zeroedEdramBase = ~0u; // EDRAM base a depth clear to zero has just emptied (BindSurfaces)
 std::mutex g_surfaceMutex;           // EDRAM surfaces
 // Parallel segments: texture uploads and copies a worker makes go to this list, executed
 // before the segment's draws (another worker's earlier draws may use the same texture).
 RecordedList* g_prepList = nullptr;
+
+// The microcode of shaders a context loaded lately, per stage, by hash (direct-mapped). Titles switch
+// between a few shaders from draw to draw: going back to one is a pointer change, not a copy.
+struct ShaderCodeCache
+{
+    struct Slot
+    {
+        uint64_t hash = 0;
+        std::vector<uint32_t> code;
+    } slots[2][128];
+};
+const std::vector<uint32_t> g_noShaderCode;
 
 // What a thread recording draws keeps for itself: its command list, the bound surfaces and
 // shaders. The command processor thread uses the main context (the frame's list); draw
@@ -744,8 +827,10 @@ struct DrawContext
     // The bound surfaces.
     ComPtr<ID3D12Resource> color, depth;
     D3D12_RESOURCE_STATES colorState = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    // Active shaders: the last microcode loaded per stage.
-    std::vector<uint32_t> vsCode, psCode;
+    // Active shaders: the last microcode loaded per stage (a slot of codeCache once one is loaded).
+    const std::vector<uint32_t>* vsCode = &g_noShaderCode;
+    const std::vector<uint32_t>* psCode = &g_noShaderCode;
+    std::unique_ptr<ShaderCodeCache> codeCache;
     uint64_t vsHash = 0, psHash = 0;
     bool worker = false; // a draw worker: frame-level work (begin, resolves, swaps) is not its job
     uint32_t draws = 0;  // a worker's draws, added to drawsThisFrame once at the end of its piece
@@ -753,6 +838,21 @@ struct DrawContext
 DrawContext g_mainContext;
 thread_local DrawContext* t_context = nullptr;
 inline DrawContext& C() { return t_context ? *t_context : g_mainContext; }
+// Locked ops on the draw path: each also drains the write-combined ring writes before it, so they are skipped
+// where they can't matter: counters and the dynamic-buffer lock off the draw pieces (pieces run only inside
+// RendererRunPieces, which waits for them all, so a non-worker context is alone), the shader-edit lock until
+// an edit is made. =1: the old way (A/B).
+LiveSwitch g_sw_REGPU_PS_EDIT_LOCK("REGPU_PS_EDIT_LOCK");
+LiveSwitch g_sw_REGPU_LOCKED_COUNTERS("REGPU_LOCKED_COUNTERS");
+LiveSwitch g_sw_REGPU_DYNAMIC_LOCK("REGPU_DYNAMIC_LOCK");
+// A per-frame counter: only piece workers add to one at once, so elsewhere a plain add does.
+template <class T> inline void Bump(std::atomic<T>& v)
+{
+    if (C().worker || g_sw_REGPU_LOCKED_COUNTERS)
+        v.fetch_add(1, std::memory_order_relaxed);
+    else
+        v.store(v.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
 
 // Holds the texture lock and, on a draw worker, records into the segment's prep list.
 struct TextureScope
@@ -1054,6 +1154,8 @@ struct SlotBinding
     float tbias[4] = {};
     bool samplesResolve = false;
     bool vrStereo = false; // the image differs by eye
+    bool resolveFree = false; // a plain 2D texture, not a resolve: still good after a resolve elsewhere (see the slot loop)
+    float lodShift = 0.0f;    // the LOD bias added for the scene scale when it was made
 };
 // A cache valid for one frame: an open-addressed table whose slots carry the frame they were filled
 // in; a slot of another frame is empty, so a new frame starts with an empty table without clearing
@@ -1514,6 +1616,33 @@ D3D12_GPU_DESCRIPTOR_HANDLE Gpu(ID3D12DescriptorHeap* heap, UINT index, UINT str
     return h;
 }
 
+bool g_gpuUploadHeap = false; // GPU upload heaps reported and allowed (see the ring set-up)
+
+// An upload ring in a GPU upload heap, mapped (write-combined VRAM: the CPU only writes it); null if refused.
+ComPtr<ID3D12Resource> CreateGpuUploadRing(UINT64 size, uint8_t*& cpu)
+{
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = size;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> r;
+    const HRESULT hr = g_r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r));
+    if (FAILED(hr) || FAILED(r->Map(0, nullptr, reinterpret_cast<void**>(&cpu))))
+    {
+        Log("renderer: GPU upload heap ring of %llu MB failed (0x%08X): ring stays in system memory", (unsigned long long)(size >> 20), unsigned(hr));
+        cpu = nullptr;
+        return nullptr;
+    }
+    CountCreate("buffer");
+    return r;
+}
+
 ComPtr<ID3D12Resource> CreateBuffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state)
 {
     D3D12_HEAP_PROPERTIES hp{};
@@ -1581,8 +1710,14 @@ bool PhysicalHeapAliasesGuest(ID3D12Device* d, ID3D12Resource* physical)
 // Depth resolves: a depth-stencil buffer can only be copied whole, so the
 // resolve rectangle is drawn into an R32_FLOAT texture by a tiny pass that
 // reads the depth buffer at the same pixel.
-// The highest sample count up to want that the device supports for both the colour and depth formats (1 when none).
-uint32_t SupportedMsaa(uint32_t want)
+// DLSS, FSR 3 or FSR 4: the scene is reconstructed over several frames (motion vectors, jitter).
+bool TemporalUpscalerChosen(const Settings& st)
+{
+    return st.upscaler == Settings::Upscaler::Dlss || st.upscaler == Settings::Upscaler::Fsr3 || st.upscaler == Settings::Upscaler::Fsr4;
+}
+
+// The highest sample count up to `want` the device supports for the colour and depth formats (1 when none).
+uint32_t DeviceMsaa(uint32_t want)
 {
     for (want = want > 8 ? 8 : want; want > 1; want /= 2)
     {
@@ -1592,6 +1727,17 @@ uint32_t SupportedMsaa(uint32_t want)
             return want;
     }
     return 1;
+}
+
+// The scene surfaces' sample count for the setting `want`: as the device allows, and 1 while a temporal
+// upscaler is chosen (they anti-alias themselves; MSAA under them removed the device in FM2, and FSR 4
+// crashed creating its context with 4x in FM4). REGPU_TEMPORAL_MSAA=1: as set (A/B).
+uint32_t SupportedMsaa(uint32_t want)
+{
+    static const bool keep = getenv("REGPU_TEMPORAL_MSAA") != nullptr;
+    if (!keep && TemporalUpscalerChosen(GetSettings()))
+        return 1;
+    return DeviceMsaa(want);
 }
 
 void InitDepthBlit()
@@ -1610,7 +1756,7 @@ void InitDepthBlit()
     params[0].DescriptorTable.pDescriptorRanges = &range;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[1].Constants.Num32BitValues = 7; // (the seventh: the surface's layer, VR)
+    params[1].Constants.Num32BitValues = 8; // (the eighth: the surface's layer, VR)
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rs{};
     rs.NumParameters = 2;
@@ -1634,16 +1780,17 @@ void InitDepthBlit()
         all("Texture2D<uint2> stencilTex", "Texture2DArray<uint2> stencilTex");
         all("Texture2DMS<float, SAMPLES>", "Texture2DMSArray<float, SAMPLES>");
         all("Texture2DMS<float4, SAMPLES>", "Texture2DMSArray<float4, SAMPLES>");
-        all("uint toGamma; };", "uint toGamma; uint layer; };");
-        all(".Load(int3(int2(pos.xy), 0))", ".Load(int4(int2(pos.xy), layer, 0))");
-        all("depthMs.Load(int2(pos.xy), 0)", "depthMs.Load(int3(int2(pos.xy), layer), 0)");
-        all("colorMs.Load(int2(pos.xy), i)", "colorMs.Load(int3(int2(pos.xy), layer), i)");
+        all("int srcRow; };", "int srcRow; uint layer; };");
+        all(".Load(int3(int2(pos.x, pos.y - srcRow), 0))", ".Load(int4(int2(pos.x, pos.y - srcRow), layer, 0))");
+        all("depthMs.Load(int2(pos.x, pos.y - srcRow), 0)", "depthMs.Load(int3(int2(pos.x, pos.y - srcRow), layer), 0)");
+        all("colorMs.Load(int2(pos.x, pos.y - srcRow), i)", "colorMs.Load(int3(int2(pos.x, pos.y - srcRow), layer), i)");
         return s;
     };
     static const char kSourceText[] = R"(
 Texture2D<float> depthTex : register(t0);
 Texture2D<float4> colorTex : register(t0);
-cbuffer Blit : register(b0) { float scale; uint swapRB; uint clampDest; float destMin; float destMax; uint toGamma; };
+// srcRow: the surface row the image's first written row comes from (a band of a taller image, BlitResolve).
+cbuffer Blit : register(b0) { float scale; uint swapRB; uint clampDest; float destMin; float destMax; uint toGamma; int srcRow; };
 // Xenia's LinearToPWLGamma: what a k_8_8_8_8_GAMMA surface holds in memory.
 float LinearToPWLGamma(float l)
 {
@@ -1668,7 +1815,7 @@ float4 vs(uint id : SV_VertexID) : SV_Position
 }
 float ps(float4 pos : SV_Position) : SV_Target
 {
-    return depthTex.Load(int3(int2(pos.xy), 0));
+    return depthTex.Load(int3(int2(pos.x, pos.y - srcRow), 0));
 }
 Texture2D<uint2> stencilTex : register(t1);
 // 20e4 (D24FS8): 4-bit exponent biased by 15, 20-bit mantissa, [0, 2).
@@ -1683,14 +1830,14 @@ uint Encode20e4(float v)
 }
 float4 psPack(float4 pos : SV_Position) : SV_Target
 {
-    float z = depthTex.Load(int3(int2(pos.xy), 0));
-    uint st = stencilTex.Load(int3(int2(pos.xy), 0)).g;
+    float z = depthTex.Load(int3(int2(pos.x, pos.y - srcRow), 0));
+    uint st = stencilTex.Load(int3(int2(pos.x, pos.y - srcRow), 0)).g;
     uint d = swapRB != 0 ? Encode20e4(z) : uint(round(saturate(z) * 16777215.0));
     return float4(float(st & 0xFFu), float(d & 0xFFu), float((d >> 8) & 0xFFu), float(d >> 16)) / 255.0;
 }
 float4 psColor(float4 pos : SV_Position) : SV_Target
 {
-    float4 c = colorTex.Load(int3(int2(pos.xy), 0)) * scale;
+    float4 c = colorTex.Load(int3(int2(pos.x, pos.y - srcRow), 0)) * scale;
     if (clampDest) c = clamp(c, destMin, destMax);
     if (toGamma & 1u) c.rgb = float3(LinearToPWLGamma(c.r), LinearToPWLGamma(c.g), LinearToPWLGamma(c.b));
     if (toGamma & 2u) c.a = round(saturate(c.a) * 3.0) / 3.0; // a 2-bit alpha destination (k_2_10_10_10)
@@ -1736,12 +1883,13 @@ float4 psColor(float4 pos : SV_Position) : SV_Target
     // change it while the game runs): depth takes sample 0, colour averages all samples.
     for (uint32_t samples = 2; samples <= 8; samples *= 2)
     {
-        if (SupportedMsaa(samples) != samples)
+        if (DeviceMsaa(samples) != samples)
             continue;
         const std::string msSource = "#define SAMPLES " + std::to_string(samples) + R"(
 Texture2DMS<float, SAMPLES> depthMs : register(t0);
 Texture2DMS<float4, SAMPLES> colorMs : register(t0);
-cbuffer Blit : register(b0) { float scale; uint swapRB; uint clampDest; float destMin; float destMax; uint toGamma; };
+// srcRow: the surface row the image's first written row comes from (a band of a taller image, BlitResolve).
+cbuffer Blit : register(b0) { float scale; uint swapRB; uint clampDest; float destMin; float destMax; uint toGamma; int srcRow; };
 // Xenia's LinearToPWLGamma: what a k_8_8_8_8_GAMMA surface holds in memory.
 float LinearToPWLGamma(float l)
 {
@@ -1766,13 +1914,13 @@ float4 vs(uint id : SV_VertexID) : SV_Position
 }
 float ps(float4 pos : SV_Position) : SV_Target
 {
-    return depthMs.Load(int2(pos.xy), 0);
+    return depthMs.Load(int2(pos.x, pos.y - srcRow), 0);
 }
 float4 psColor(float4 pos : SV_Position) : SV_Target
 {
     float4 c = 0;
     [unroll] for (int i = 0; i < SAMPLES; i++)
-        c += colorMs.Load(int2(pos.xy), i);
+        c += colorMs.Load(int2(pos.x, pos.y - srcRow), i);
     c = c / SAMPLES * scale;
     if (clampDest) c = clamp(c, destMin, destMax);
     if (toGamma & 1u) c.rgb = float3(LinearToPWLGamma(c.r), LinearToPWLGamma(c.g), LinearToPWLGamma(c.b));
@@ -2102,6 +2250,17 @@ void Init()
         // and the frame a world loads in filled 64 MB and dropped draws until the ring had grown.)
         : regpu::GetConfig().uploadRingMB ? std::clamp<UINT64>(regpu::GetConfig().uploadRingMB, 16, 2048) : g_r.physical && !getenv("REGPU_NO_DIRECT_FETCH") ? 128 : 384) << 20;
     Log("renderer: upload ring %llu MB per frame", (unsigned long long)(kRingSize >> 20));
+    // GPU upload heaps (OPTIONS16; true only with resizable BAR / Smart Access Memory on): the upload ring can live
+    // in VRAM. A second ring per frame slot is made there for the live switch REGPU_GPU_UPLOAD_RING (off by
+    // default; FM2's 4070: +6.5% at 1440p, -9% at 720p). REGPU_NO_GPU_UPLOAD_RING=1: not made.
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS16 o16{};
+        const bool queried = SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &o16, sizeof(o16)));
+        g_gpuUploadHeap = queried && o16.GPUUploadHeapSupported;
+        Log("renderer: GPU upload heaps %s", !queried ? "unknown (OPTIONS16 not reported)" : g_gpuUploadHeap ? "supported (resizable BAR on)" : "not supported");
+        if (getenv("REGPU_NO_GPU_UPLOAD_RING"))
+            g_gpuUploadHeap = false;
+    }
     for (UINT i = 0; i < kFrames; i++)
     {
         FrameResources& f = g_r.frames[i];
@@ -2109,6 +2268,9 @@ void Init()
         f.ring = CreateBuffer(kRingSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         f.ring->Map(0, nullptr, reinterpret_cast<void**>(&f.ringCpu));
         f.ringSize = kRingSize;
+        if (g_gpuUploadHeap && !(f.ringAlt = CreateGpuUploadRing(kRingSize, f.ringAltCpu)))
+            g_gpuUploadHeap = false;
+        f.ringAltSize = f.ringAlt ? kRingSize : 0;
         f.descriptorBase = i * kDescriptorsPerFrame;
     }
     Check(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_r.frames[0].allocator.Get(), nullptr, IID_PPV_ARGS(&g_r.realList)),
@@ -2126,6 +2288,21 @@ void Init()
 double g_gpuWaitSeconds = 0; // CP thread blocked on the host GPU (frame resources)
 
 FrameResources& Frame() { return g_r.frames[g_r.frameIndex]; }
+// Asynchronous frame end (from FM3-ReGPU via FM2): the frame's list is closed and submitted, and the present and
+// fence queued, on the command-list replay thread, so the command processor (or draw thread) no longer waits for
+// the replay at every swap. g_asyncFrameEnded: the next frame starts in a pool list (BeginFrameIfNeeded).
+// g_asyncEndPending: queued and not yet run; other submissions wait for it first (FlushAsyncFrameEnd), so the
+// queue order and the fence values stay as they were. Opt-in, REGPU_ASYNC_FRAME_END=1 (live): no clear gain on
+// the FX (PGR4: 59.3/56.8 fps parked against 57.9/57.8, with 60 ms hitches in one run).
+bool g_asyncFrameEnded = false;
+std::atomic<bool> g_asyncEndPending{ false };
+thread_local bool t_inAsyncEnd = false;
+ID3D12GraphicsCommandList* AcquireList();
+void FlushAsyncFrameEnd()
+{
+    if (!t_inAsyncEnd && g_asyncEndPending.load(std::memory_order_acquire))
+        g_r.recorder.Real();
+}
 
 // A new output resolution (regpu::SetOutputSize), taken at the start of a frame with the host GPU idle:
 // the EDRAM surfaces (made at the output size on first use) are dropped and come back at the new size,
@@ -2177,6 +2354,7 @@ void ApplyOutputSize()
     g_r.readback = CreateBuffer(UINT64((OutputWidth() * 4 + 255) & ~255u) * OutputHeight(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     g_upscale.depth.Reset();
     g_upscale.motion.Reset();
+    g_upscale.reactive.Reset();
     g_upscale.dlaaOut.Reset();
     g_upscale.renderWidth = g_upscale.renderHeight = 0;
     g_upscale.reset = true;
@@ -2230,7 +2408,7 @@ Renderer::Surface& GetSurface(bool depth, uint32_t base)
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC td{};
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    td.Width = OutputWidth();
+    td.Width = SurfaceWidth();
     td.Height = SurfaceHeight();
     td.DepthOrArraySize = vr::Enabled() ? 2 : 1; // VR: a layer an eye
     td.MipLevels = 1;
@@ -2256,9 +2434,9 @@ Renderer::Surface& GetSurface(bool depth, uint32_t base)
         {
             dsvDesc.ViewDimension = g_msaa > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
             if (g_msaa > 1)
-                dsvDesc.Texture2DMSArray.ArraySize = 2;
+                dsvDesc.Texture2DMSArray = { 0, 2 }; // (every field: {} above clears only the union's first member)
             else
-                dsvDesc.Texture2DArray.ArraySize = 2;
+                dsvDesc.Texture2DArray = { 0, 0, 2 };
         }
         C().list->CreateDepthStencilView(g_r.device, s.resource.Get(), dsvDesc, s.view); // in order with the recorded commands
     }
@@ -2383,6 +2561,13 @@ void SelectSurfaces(bool force)
 UINT BindlessIndexLocked(ID3D12Resource* resource, DXGI_FORMAT format, uint32_t kind);
 // The per-draw functions' switches, at namespace scope: as function-local statics each one checked
 // its initialisation guard on every draw (dozens a draw).
+LiveSwitch g_sw_REGPU_ALL_BOOL_LOOP("REGPU_ALL_BOOL_LOOP");
+// Below the output resolution (a temporal upscaler's scene): mips biased sharper by log2 of the scale (see the slot loop).
+inline float LodShift()
+{
+    static LiveSwitch noLodBias("REGPU_NO_LOD_BIAS");
+    return g_sceneScale < 1.0f && !noLodBias ? std::log2(g_sceneScale) : 0.0f;
+}
 LiveSwitch g_sw_REGPU_ALL_CONSTANTS("REGPU_ALL_CONSTANTS");
 LiveSwitch g_sw_REGPU_ASYNC_SHADERS("REGPU_ASYNC_SHADERS");
 LiveSwitch g_sw_REGPU_CONSTANTS_BY_COUNT("REGPU_CONSTANTS_BY_COUNT");
@@ -2605,6 +2790,297 @@ void WaitFenceValue(UINT64 value, DWORD timeoutMs)
             (unsigned long long)g_r.fence->GetCompletedValue());
 }
 
+// Static vertex and index buffers kept in video memory. The Xenos reads them from memory it shares with the
+// CPU; read in place, a PC's GPU fetches them over the PCIe bus for every draw of every frame (PGR4's race grid:
+// ~55 MB a frame, 54 fps against 63 with them here, GTX 970 at 1080p). A buffer DynamicBuffer calls unchanging is
+// copied here, at the same offset as in guest physical memory, and the shaders' view of guest memory (t1) is
+// this buffer instead. It is a reserved resource: only the 64 KB tiles holding such buffers have memory, up to
+// REGPU_VERTEX_MIRROR_MB (192). When those run out, buffers not drawn for 300 frames make room; if that is not
+// enough, everything is read in place again for 1800 frames. REGPU_NO_VERTEX_MIRROR=1: always in place (live).
+struct VertexMirror
+{
+    static constexpr UINT kTile = 64 << 10, kHeapTiles = 256;
+    static constexpr uint32_t kNoTile = ~0u;
+    struct Range
+    {
+        uint64_t hash = 0, frame = ~0ull, dynamicUntil = 0;
+        uint64_t used = 0, nextTry = 0;
+        uint64_t full = 0; // hash of every byte, as of the last copy (or the last try)
+        uint32_t address = 0, bytes = 0, strikes = 0, uses = 0, nextUse = 0; // uses: frames it was drawn in
+        bool mirrored = false, pending = false, listed = false;
+    };
+    ComPtr<ID3D12Resource> buffer;
+    std::vector<ComPtr<ID3D12Heap>> heaps;
+    std::vector<uint32_t> tiles; // each tile's place in the heaps, or kNoTile
+    std::vector<uint32_t> free;
+    bool on = false, failed = false;
+    uint64_t offUntil = 0;
+    std::vector<Range*> pending, ranges; // (Ranges live in DynamicBuffer's map: their addresses are stable)
+    size_t check = 0, trace = 0;
+} g_mirror;
+
+// DynamicBuffer's content checks are sampled (a dword in 256 bytes), and only every 16th frame once a buffer is
+// quiet. Read in place, a write they miss shows at once; a copy would stay stale (PGR4's menu: 320 KB buffers partly
+// rewritten). So a buffer is mirrored once its whole content stayed the same for 16 uses, and this thread
+// goes on hashing the mirrored ones in turn; one that changes is copied every frame from then on.
+namespace mirrorcheck
+{
+struct Job
+{
+    VertexMirror::Range* range;
+    uint32_t address, bytes;
+    uint64_t full;
+    bool changed;
+};
+std::mutex g_mutex;
+std::condition_variable g_wake;
+std::vector<Job> g_jobs;
+std::atomic<bool> g_busy{ false }; // the jobs are the thread's until it clears this
+
+void Post()
+{
+    static std::once_flag started;
+    std::call_once(started, [] {
+        std::thread([] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            for (;;)
+            {
+                {
+                    std::unique_lock lock(g_mutex);
+                    g_wake.wait(lock, [] { return g_busy.load(); });
+                }
+                for (Job& j : g_jobs)
+                    j.changed = FullHash(GuestPtr<uint8_t>(GpuPhysToGuest(j.address)), j.bytes) != j.full;
+                g_busy.store(false, std::memory_order_release);
+            }
+        }).detach();
+    });
+    {
+        std::lock_guard lock(g_mutex);
+        g_busy = true;
+    }
+    g_wake.notify_one();
+}
+}
+
+void CreateVertexMirror()
+{
+    VertexMirror& m = g_mirror;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+    D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+    g_r.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+    g_r.device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch));
+    m.failed = true;
+    if (arch.UMA || options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED)
+    {
+        Log("renderer: static geometry is read in place (%s)", arch.UMA ? "the GPU shares the CPU's memory" : "no tiled resources");
+        return;
+    }
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = g_r.physical->GetDesc().Width;
+    bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const HRESULT hr = g_r.device->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&m.buffer));
+    if (FAILED(hr))
+    {
+        Log("renderer: static geometry is read in place (reserving its buffer failed %08X)", unsigned(hr));
+        return;
+    }
+    m.tiles.assign(size_t((bd.Width + VertexMirror::kTile - 1) / VertexMirror::kTile), VertexMirror::kNoTile);
+    m.failed = false;
+    Log("renderer: static geometry is kept in video memory");
+}
+
+// Gives every tile of a range memory. False: there is none left.
+bool MapMirrorTiles(uint32_t first, uint32_t last)
+{
+    VertexMirror& m = g_mirror;
+    static const size_t maxHeaps = [] {
+        const char* e = getenv("REGPU_VERTEX_MIRROR_MB");
+        return size_t(std::clamp(e ? atoi(e) : 192, 16, 512)) / 16;
+    }();
+    size_t need = 0;
+    for (uint32_t t = first; t <= last; t++)
+        need += m.tiles[t] == VertexMirror::kNoTile;
+    while (m.free.size() < need && m.heaps.size() < maxHeaps)
+    {
+        D3D12_HEAP_DESC hd{};
+        hd.SizeInBytes = UINT64(VertexMirror::kTile) * VertexMirror::kHeapTiles;
+        hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        ComPtr<ID3D12Heap> heap;
+        if (FAILED(g_r.device->CreateHeap(&hd, IID_PPV_ARGS(&heap))))
+            break;
+        const uint32_t base = uint32_t(m.heaps.size()) * VertexMirror::kHeapTiles;
+        for (uint32_t i = VertexMirror::kHeapTiles; i--;)
+            m.free.push_back(base + i);
+        m.heaps.push_back(std::move(heap));
+    }
+    if (m.free.size() < need)
+    {
+        // Memory of buffers no longer drawn. (8 frames for one that has started changing: frames in flight read it.)
+        std::vector<bool> live(m.tiles.size());
+        std::erase_if(m.ranges, [&](VertexMirror::Range* r) {
+            if (r->used + (r->mirrored ? 300 : 8) < g_r.frame)
+            {
+                r->mirrored = r->listed = false;
+                return true;
+            }
+            for (uint32_t t = r->address / VertexMirror::kTile, e = (r->address + r->bytes - 1) / VertexMirror::kTile; t <= e; t++)
+                live[t] = true;
+            return false;
+        });
+        for (size_t t = 0; t < m.tiles.size(); t++)
+            if (m.tiles[t] != VertexMirror::kNoTile && !live[t] && (t < first || t > last))
+            {
+                m.free.push_back(m.tiles[t]);
+                m.tiles[t] = VertexMirror::kNoTile;
+            }
+        if (m.free.size() < need)
+            return false;
+    }
+    for (uint32_t t = first; t <= last;)
+    {
+        if (m.tiles[t] != VertexMirror::kNoTile)
+        {
+            t++;
+            continue;
+        }
+        const uint32_t start = t, place = m.free.back();
+        UINT count = 0;
+        do
+        {
+            m.tiles[t++] = m.free.back();
+            m.free.pop_back();
+            count++;
+        } while (t <= last && m.tiles[t] == VertexMirror::kNoTile && !m.free.empty() && m.free.back() == place + count &&
+                 m.free.back() / VertexMirror::kHeapTiles == place / VertexMirror::kHeapTiles);
+        const D3D12_TILED_RESOURCE_COORDINATE at{ start, 0, 0, 0 };
+        const D3D12_TILE_REGION_SIZE size{ count, FALSE, 0, 0, 0 };
+        const D3D12_TILE_RANGE_FLAGS flags = D3D12_TILE_RANGE_FLAG_NONE;
+        const UINT offset = place % VertexMirror::kHeapTiles;
+        g_r.queue->UpdateTileMappings(m.buffer.Get(), 1, &at, &size, m.heaps[place / VertexMirror::kHeapTiles].Get(), 1, &flags, &offset, &count,
+                                      D3D12_TILE_MAPPING_FLAG_NONE);
+    }
+    return true;
+}
+
+// At a frame's start, no draw worker running: copies what the last frame asked for.
+void UpdateVertexMirror()
+{
+    static LiveSwitch never("REGPU_NO_VERTEX_MIRROR"), trace("REGPU_TRACE_MIRROR");
+    VertexMirror& m = g_mirror;
+    if (!never && !m.buffer && !m.failed)
+        CreateVertexMirror();
+    m.on = !never && m.buffer && g_r.frame >= m.offUntil;
+    if (!m.on)
+        return;
+    const uint32_t width = uint32_t(g_r.physical->GetDesc().Width);
+    UINT64 budget = 16ull << 20;
+    bool any = false;
+    // What the checking thread found since the last frame.
+    const bool idle = !mirrorcheck::g_busy.load(std::memory_order_acquire);
+    if (idle)
+    {
+        for (const mirrorcheck::Job& j : mirrorcheck::g_jobs)
+            if (j.changed && j.range->mirrored && j.range->full == j.full)
+            {
+                j.range->mirrored = false;
+                j.range->dynamicUntil = ~0ull;
+            }
+        mirrorcheck::g_jobs.clear();
+    }
+    size_t done = 0;
+    for (; done < m.pending.size() && budget; done++)
+    {
+        VertexMirror::Range* r = m.pending[done];
+        r->pending = false;
+        if (g_r.frame <= r->dynamicUntil || !r->bytes)
+            continue;
+        budget -= std::min<UINT64>(budget, r->bytes);
+        const uint64_t full = FullHash(GuestPtr<uint8_t>(GpuPhysToGuest(r->address)), r->bytes);
+        if (full != r->full || !r->strikes)
+        {
+            // (The first try only notes the content.)
+            r->full = full;
+            r->nextTry = g_r.frame + 16;
+            r->nextUse = r->uses + 16; // (one of several used in turn is seen changing only over that many uses)
+            if (++r->strikes > 4)
+            {
+                r->dynamicUntil = g_r.frame + 600;
+                r->strikes = 0;
+            }
+            continue;
+        }
+        if (!MapMirrorTiles(r->address / VertexMirror::kTile, (std::min(r->address + r->bytes, width) - 1) / VertexMirror::kTile))
+        {
+            Log("renderer: static geometry needs more than %zu MB of video memory: read in place for now", m.heaps.size() * 16);
+            m.offUntil = g_r.frame + 1800;
+            m.on = false;
+            for (VertexMirror::Range* p : m.pending)
+                p->pending = false;
+            m.pending.clear();
+            break;
+        }
+        const uint32_t first = r->address & ~3u, end = (r->address + r->bytes + 3) & ~3u;
+        C().list->CopyBufferRegion(m.buffer.Get(), first, g_r.physical.Get(), first, end - first);
+        // A buffer the title has since put this one over loses its copy. Its own check can't tell: the same
+        // mesh loaded back to the same place matches again (PGR4's car, from the menu to the race: exploded).
+        // One still drawn has the same bytes where they overlap: this one's content has been steady for 16 frames.
+        for (VertexMirror::Range* o : m.ranges)
+            if (o->mirrored && o != r && o->used + 8 < g_r.frame && o->address < end && first < o->address + o->bytes)
+                o->mirrored = false;
+        any = r->mirrored = true;
+        if (!r->listed)
+            m.ranges.push_back(r);
+        r->listed = true;
+    }
+    if (m.on)
+        m.pending.erase(m.pending.begin(), m.pending.begin() + done);
+    auto inUse = [&](const VertexMirror::Range* r) { return r->mirrored && r->used + 8 >= g_r.frame; };
+    if (m.on && idle)
+    {
+        UINT64 bytes = 0;
+        for (size_t n = m.ranges.size(); n && bytes < (4ull << 20); n--)
+        {
+            m.check = m.check + 1 < m.ranges.size() ? m.check + 1 : 0;
+            if (VertexMirror::Range* r = m.ranges[m.check]; inUse(r))
+            {
+                mirrorcheck::g_jobs.push_back({ r, r->address, r->bytes, r->full, false });
+                bytes += r->bytes;
+            }
+        }
+        if (bytes)
+            mirrorcheck::Post();
+    }
+    // REGPU_TRACE_MIRROR=1: the same check here, slowly, logging each buffer drawn from a stale copy.
+    for (size_t n = trace && m.on ? std::min<size_t>(m.ranges.size(), 200) : 0; n; n--)
+    {
+        m.trace = m.trace + 1 < m.ranges.size() ? m.trace + 1 : 0;
+        VertexMirror::Range* r = m.ranges[m.trace];
+        static std::unordered_map<uint64_t, uint32_t> stale;
+        if (r->mirrored && r->used + 1 >= g_r.frame && FullHash(GuestPtr<uint8_t>(GpuPhysToGuest(r->address)), r->bytes) != r->full)
+            if (const uint32_t times = ++stale[uint64_t(r->address) << 32 | r->bytes]; times == 1 || times == 10 || times == 100)
+                Log("mirror: %08X %u bytes is stale (%u times, frame %llu)", r->address, r->bytes, times, (unsigned long long)g_r.frame);
+    }
+    if (any)
+    {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = { m.buffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+        C().list->ResourceBarrier(1, &b);
+    }
+    static size_t logged = 0;
+    if (m.heaps.size() > logged)
+    {
+        logged = m.heaps.size();
+        Log("renderer: static geometry in video memory: %zu buffers, %zu MB", m.ranges.size(), logged * 16);
+    }
+}
+
 void BeginFrameIfNeeded()
 {
     if (g_r.listOpen)
@@ -2819,18 +3295,36 @@ void BeginFrameIfNeeded()
         }
         f.timed = false;
     }
-    f.allocator->Reset();
     f.poolUsed = 0;
-    g_r.recorder.Rebind(g_r.realList.Get()); // (a pool list may have continued last frame)
-    C().list->Reset(f.allocator.Get(), nullptr);
+    if (g_asyncFrameEnded)
+    {
+        // The last frame ended on the replay thread, which closes its list: this one records into a pool
+        // list of its own slot, without waiting for that (Rebind would).
+        g_asyncFrameEnded = false;
+        g_r.recorder.Switch(AcquireList());
+    }
+    else
+    {
+        f.allocator->Reset();
+        g_r.recorder.Rebind(g_r.realList.Get()); // (a pool list may have continued last frame)
+        C().list->Reset(f.allocator.Get(), nullptr);
+    }
     // This frame's scene phase and scale (see UpscaleScene).
     {
         const Settings& st = GetSettings();
-        const bool temporalUpscaler = st.upscaler == Settings::Upscaler::Dlss || st.upscaler == Settings::Upscaler::Fsr3;
+        const bool temporalChosen = TemporalUpscalerChosen(st);
+        // DLSS and FSR 3/4 anti-alias the image themselves; with MSAA as well the device was removed at the first
+        // scene resolve (FM2), and FSR 4 crashed at context creation with 4x (FM4). The scene surfaces are 1x
+        // while one is chosen at the start or with SetMsaa; one chosen live with MSAA on waits for that.
+        const bool temporalUpscaler = temporalChosen && g_msaa == 1;
+        if (temporalChosen && g_msaa > 1)
+            LOG_ONCE("upscale: a temporal upscaler needs MSAA off (%ux now): FSR 1 until the anti-aliasing is set again", g_msaa);
         const float scale = st.SceneScale();
         g_upscale.switchedThisFrame = false;
+        g_upscale.fullResolveBase = ~0u;
+        static LiveSwitch anyFrame("REGPU_TEMPORAL_ANY_FRAME");
         g_scenePhase = st.upscaler != Settings::Upscaler::Off && (temporalUpscaler || scale < 1.0f) && g_r.frame >= g_upscale.retryFrame &&
-            (!temporalUpscaler || TemporalInit());
+            (!temporalUpscaler || ((g_upscale.sceneOk || anyFrame) && TemporalInit()));
         g_temporal = g_scenePhase && temporalUpscaler;
         g_sceneScale = g_scenePhase ? scale : 1.0f;
         if (g_temporal)
@@ -2853,15 +3347,36 @@ void BeginFrameIfNeeded()
         if (used > f.ringSize / 2)
             Log("renderer: upload ring peak %llu MB of %llu", (unsigned long long)(used >> 20), (unsigned long long)(f.ringSize >> 20));
     }
+    // REGPU_GPU_UPLOAD_RING: this slot's ring in VRAM or system memory (its last use finished with its frame).
+    if (static LiveSwitch vramRing("REGPU_GPU_UPLOAD_RING"); f.ringAlt && bool(vramRing) != f.ringInVram)
+    {
+        std::swap(f.ring, f.ringAlt);
+        std::swap(f.ringCpu, f.ringAltCpu);
+        std::swap(f.ringSize, f.ringAltSize);
+        f.ringInVram = !f.ringInVram;
+        if (frameIndex == 0)
+            Log("renderer: upload ring in %s", f.ringInVram ? "VRAM (GPU upload heap)" : "system memory");
+    }
     if (const UINT64 want = g_ringWant.load(); want > f.ringSize)
     {
         f.garbage.push_back(f.ring); // the old ring may still be referenced by views until this frame's end
-        f.ring = CreateBuffer(want, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-        f.ring->Map(0, nullptr, reinterpret_cast<void**>(&f.ringCpu));
+        uint8_t* cpu = nullptr;
+        ComPtr<ID3D12Resource> vram = f.ringInVram ? CreateGpuUploadRing(want, cpu) : nullptr;
+        if (vram)
+        {
+            f.ring = vram;
+            f.ringCpu = cpu;
+        }
+        else
+        {
+            f.ring = CreateBuffer(want, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            f.ring->Map(0, nullptr, reinterpret_cast<void**>(&f.ringCpu));
+        }
         f.ringSize = want;
         Log("renderer: upload ring grown to %llu MB", (unsigned long long)(want >> 20));
     }
     f.ringUsed = 0;
+    g_ringEpoch.fetch_add(1, std::memory_order_relaxed);
     f.uploads.clear();
     // Guest memory not mapped at init: try again a few times (see MapGuestMemory).
     if (!g_r.physical && (g_r.frame == 30 || g_r.frame == 120 || g_r.frame == 600 || g_r.frame == 2400) && !getenv("REGPU_NO_MAP_RETRY"))
@@ -2878,31 +3393,8 @@ void BeginFrameIfNeeded()
         if (g_r.physical)
         {
             raw.Buffer.NumElements = UINT(g_r.physical->GetDesc().Width / 4);
-            static bool videoTried = false;
-            if ((vr::Enabled() || getenv("REGPU_VIDEO_VERTICES")) && !getenv("REGPU_NO_VIDEO_VERTICES") && !videoTried)
-            {
-                videoTried = true;
-                D3D12_HEAP_PROPERTIES hp{};
-                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-                D3D12_RESOURCE_DESC rd{};
-                rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                rd.Width = g_r.physical->GetDesc().Width;
-                rd.Height = 1;
-                rd.DepthOrArraySize = 1;
-                rd.MipLevels = 1;
-                rd.SampleDesc.Count = 1;
-                rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                const HRESULT hr = g_r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_videoShadow));
-                // (Without the video memory for it: read across PCIe, as before.)
-                Log("renderer: vertex data in video memory, %llu MB: %s (%08lX)", (unsigned long long)(rd.Width >> 20), SUCCEEDED(hr) ? "yes" : "no", (unsigned long)hr);
-                if (SUCCEEDED(hr))
-                    g_videoMirror = static_cast<uint8_t*>(VirtualAlloc(nullptr, SIZE_T(rd.Width), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-                if (FAILED(hr) || !g_videoMirror)
-                    g_videoShadow.Reset();
-                else
-                    g_videoPages.resize(size_t(rd.Width >> kVideoPageBits) + 1);
-            }
-            g_r.device->CreateShaderResourceView(g_videoShadow ? g_videoShadow.Get() : g_r.physical.Get(), &raw, Cpu(g_r.srvHeap.Get(), f.descriptorBase + 1, g_r.srvStride));
+            UpdateVertexMirror();
+            g_r.device->CreateShaderResourceView(g_mirror.on ? g_mirror.buffer.Get() : g_r.physical.Get(), &raw, Cpu(g_r.srvHeap.Get(), f.descriptorBase + 1, g_r.srvStride));
         }
         else
             g_r.device->CreateShaderResourceView(f.ring.Get(), &raw, Cpu(g_r.srvHeap.Get(), f.descriptorBase + 1, g_r.srvStride));
@@ -2921,7 +3413,7 @@ void BeginFrameIfNeeded()
 }
 
 // Allocates from the frame's upload ring; returns the offset (or ~0).
-UINT64 RingAlloc(UINT64 bytes, UINT64 alignment = 256)
+UINT64 RingAllocShared(UINT64 bytes, UINT64 alignment)
 {
     FrameResources& f = Frame();
     UINT64 used = f.ringUsed.load(std::memory_order_relaxed), offset;
@@ -2945,6 +3437,38 @@ UINT64 RingAlloc(UINT64 bytes, UINT64 alignment = 256)
         }
         return ~0ull;
     }
+    return offset;
+}
+
+// Small blocks come from a chunk of the ring each thread takes for itself: the command processor and
+// the draw workers otherwise took turns at the one counter, two or more times a draw (its compare-and-swap
+// was ~1.8% of the command processor, PGR4 on an FX-8350, and halving the calls did not change it).
+// REGPU_RING_NO_CHUNKS=1 (at launch): every block from the shared counter, as before.
+UINT64 RingAlloc(UINT64 bytes, UINT64 alignment = 256)
+{
+    static const bool noChunks = getenv("REGPU_RING_NO_CHUNKS") != nullptr;
+    constexpr UINT64 kChunk = 256 << 10, kSmall = 16 << 10;
+    if (noChunks || bytes > kSmall || alignment > 512)
+        return RingAllocShared(bytes, alignment);
+    struct Chunk
+    {
+        const FrameResources* frame = nullptr;
+        uint64_t epoch = 0;
+        UINT64 next = 0, end = 0;
+    };
+    thread_local Chunk c;
+    const FrameResources* f = &Frame();
+    const uint64_t epoch = g_ringEpoch.load(std::memory_order_relaxed);
+    UINT64 offset = (c.next + alignment - 1) & ~(alignment - 1);
+    if (c.frame != f || c.epoch != epoch || offset + bytes > c.end)
+    {
+        const UINT64 base = RingAllocShared(kChunk, 512);
+        if (base == ~0ull)
+            return RingAllocShared(bytes, alignment); // the ring's tail, or ~0 (the ring grows next time)
+        c = { f, epoch, base, base + kChunk };
+        offset = base;
+    }
+    c.next = offset + bytes;
     return offset;
 }
 
@@ -2977,12 +3501,9 @@ struct FrameEnv
 bool DynamicBuffer(uint32_t address, uint32_t bytes)
 {
     static LiveSwitch keepDirect("REGPU_DIRECT_DYNAMIC");
-    if (keepDirect)
+    if (keepDirect && !g_mirror.on)
         return false;
-    struct Seen
-    {
-        uint64_t hash = 0, frame = ~0ull, dynamicUntil = 0;
-    };
+    using Seen = VertexMirror::Range;
     // The answer holds for the rest of the frame once a buffer is checked in it: each thread keeps this
     // frame's answers (a map lookup and a lock per vertex fetch per draw otherwise).
     const uint64_t key = uint64_t(address) << 32 | bytes;
@@ -2991,25 +3512,44 @@ bool DynamicBuffer(uint32_t address, uint32_t bytes)
         return *a;
     static std::unordered_map<uint64_t, Seen> seen;
     static std::mutex mutex; // the draw workers (REGPU_DRAW_WORKERS) check buffers too
-    std::lock_guard lock(mutex);
-    Seen& s = seen[key];
+    // Only draw pieces get here at once: the command processor thread on its own takes no lock.
+    std::unique_lock lock(mutex, std::defer_lock);
+    const bool locking = C().worker || g_sw_REGPU_DYNAMIC_LOCK;
+    if (locking)
+        lock.lock();
+    Seen* s = &seen[key];
     // Hashing is the cost: a buffer that stopped changing (static geometry, most of them) is
     // checked every 16th frame, one that changes every frame.
-    const bool due = s.frame == ~0ull || g_r.frame <= s.dynamicUntil || g_r.frame >= s.frame + 16;
-    if (s.frame != g_r.frame && due)
+    const bool due = s->frame == ~0ull || g_r.frame <= s->dynamicUntil || g_r.frame >= s->frame + 16;
+    uint64_t hash = 0;
+    if (s->frame != g_r.frame && due)
     {
-        const uint64_t hash = ContentHash(GuestPtr<uint8_t>(GpuPhysToGuest(address)), bytes);
+        // Hashed outside the lock: the draw pieces otherwise queued behind one another's hashing of the
+        // buffers that change every frame (PGR4 on an FX-8350: ~1% of the command processor waited there).
+        // Two pieces may both hash a buffer; the first to finish records it. REGPU_DYNAMIC_HASH_LOCKED=1
+        // (at launch): hashed under the lock, as before.
+        static const bool hashLocked = getenv("REGPU_DYNAMIC_HASH_LOCKED") != nullptr;
+        const bool unlocked = locking && !hashLocked;
+        if (unlocked)
+            lock.unlock();
+        hash = ContentHash(GuestPtr<uint8_t>(GpuPhysToGuest(address)), bytes);
+        if (unlocked)
+        {
+            lock.lock();
+            s = &seen[key];
+        }
+    }
+    if (s->frame != g_r.frame && due)
+    {
         // A buffer seen changing once stays copied: one written in bursts (FH1's skid marks, appended
         // while the car slides) went back to being read in place 120 frames after its last change and
         // checked every 16th frame, so the next burst was read while the title wrote it (rare exploded
         // vertices on the marks). REGPU_DYNAMIC_EXPIRE=1: back to in place after 120 quiet frames, as before.
         static LiveSwitch expire("REGPU_DYNAMIC_EXPIRE");
-        // (With the copy in video memory a burst can't be read half written: a settled buffer can go back to it.)
-        if (s.frame != ~0ull && hash != s.hash)
+        if (s->frame != ~0ull && hash != s->hash)
         {
-            s.dynamicUntil = expire || g_videoShadow ? g_r.frame + 120 : ~0ull;
-            if (g_videoShadow)
-                VideoChanged(address & 0x1FFFFFFF, bytes);
+            s->dynamicUntil = std::max(s->dynamicUntil, expire ? g_r.frame + 120 : ~0ull); // (~0 from the mirror's check stays)
+            s->mirrored = false;
         }
         // A buffer seen for the first time is copied until it has stayed the same for 16 frames: with
         // early fences the title may rewrite it before the host GPU reads it, and ring-style buffers (FH1's
@@ -3017,10 +3557,10 @@ bool DynamicBuffer(uint32_t address, uint32_t bytes)
         // at first sight they exploded when the GPU ran behind (busy scenes). REGPU_NEW_BUFFERS_IN_PLACE=1:
         // read in place until seen changing, as before.
         static LiveSwitch newInPlace("REGPU_NEW_BUFFERS_IN_PLACE");
-        if (s.frame == ~0ull && !newInPlace)
-            s.dynamicUntil = g_r.frame + 16;
-        s.hash = hash;
-        s.frame = g_r.frame;
+        if (s->frame == ~0ull && !newInPlace)
+            s->dynamicUntil = g_r.frame + 16;
+        s->hash = hash;
+        s->frame = g_r.frame;
         // REGPU_TRACE_DYNAMIC=1: the buffers being copied, every 600 frames.
         static LiveSwitch trace("REGPU_TRACE_DYNAMIC");
         static uint64_t lastLog = 0;
@@ -3043,8 +3583,25 @@ bool DynamicBuffer(uint32_t address, uint32_t bytes)
             Log("dynamic: %u of %u large buffers copied, %llu KB", n, total, (unsigned long long)(bytesTotal >> 10));
         }
     }
-    const bool dynamic = g_r.frame <= s.dynamicUntil;
-    if (s.frame == g_r.frame)
+    bool dynamic = g_r.frame <= s->dynamicUntil;
+    if (g_mirror.on && !dynamic)
+    {
+        if (s->used != g_r.frame)
+            s->uses++;
+        s->used = g_r.frame;
+        if (!s->mirrored)
+        {
+            dynamic = true; // copied until the mirror has it (the next frame's start)
+            if (!s->pending && g_r.frame >= s->nextTry && s->uses >= s->nextUse && uint64_t(address & 0x1FFFFFFF) + bytes <= 0x20000000)
+            {
+                s->pending = true;
+                s->address = address & 0x1FFFFFFF;
+                s->bytes = bytes;
+                g_mirror.pending.push_back(s);
+            }
+        }
+    }
+    if (s->frame == g_r.frame || g_mirror.on)
         answered.Put(key, g_r.frame, dynamic);
     return dynamic;
 }
@@ -3239,7 +3796,7 @@ UINT64 UploadGuest(uint32_t guest, uint32_t bytes)
     const UINT64 offset = RingAlloc(std::max<uint32_t>(bytes, 16) + 16, 16);
     if (offset == ~0ull)
         return offset;
-    memcpy(f.ringCpu + offset, src, bytes);
+    HotCopy(f.ringCpu + offset, src, bytes);
     uploads.Put(key, g_r.frame, { offset, sample });
     return offset;
 }
@@ -3321,7 +3878,18 @@ bool GetIndexBuffer(uint32_t base, uint32_t count, bool is32, uint32_t endian, D
     static LiveSwitch sampledIndexHash("REGPU_INDEX_SAMPLED_HASH");
     const uint8_t* src = GuestPtr<uint8_t>(GpuPhysToGuest(base));
     const uint64_t hash = sampledIndexHash ? ContentHash(src, bytes) : FullHash(src, bytes);
-    std::lock_guard textureLock(g_textureMutex);
+    // The index arena has a lock of its own: under the texture mutex, the draw pieces queued behind one
+    // another's texture and bindless work for index buffers (PGR4 on an FX-8350: ~3% of the command
+    // processor, translating a piece itself, waited there). REGPU_INDEX_TEXTURE_LOCK=1 (at launch: one
+    // lock for every thread): the texture mutex, as before.
+    static std::mutex indexMutex;
+    static const bool textureLock = getenv("REGPU_INDEX_TEXTURE_LOCK") != nullptr;
+    std::unique_lock<std::recursive_mutex> sharedLock(g_textureMutex, std::defer_lock);
+    std::unique_lock<std::mutex> ownLock(indexMutex, std::defer_lock);
+    if (textureLock)
+        sharedLock.lock();
+    else
+        ownLock.lock();
     g_indexChanging = false;
     if (!GetIndexBufferLocked(base, count, is32, endian, view, hash))
         return false;
@@ -3675,6 +4243,34 @@ bool Rebuild(const char* line, uint64_t& hash, std::vector<uint32_t>& code)
 }
 }
 
+// A cache file written under a temporary name and renamed into place: a run killed mid-write (or one
+// reading the cache meanwhile) never finds half a file, which would load as a broken shader. The
+// temporary name is unique, so two threads storing the same file don't write into each other's.
+static bool WriteCacheFile(const std::filesystem::path& path, const void* data, size_t size)
+{
+    static std::atomic<uint32_t> serial{ 0 };
+    auto tmp = path;
+    tmp += "." + std::to_string(GetCurrentThreadId()) + "." + std::to_string(serial++) + ".tmp";
+    std::error_code ec;
+    {
+        std::ofstream out(tmp, std::ios::binary);
+        out.write(static_cast<const char*>(data), std::streamsize(size));
+        out.close();
+        if (!out)
+        {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec)
+    {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
 struct Manifest
 {
     std::mutex mutex;
@@ -3736,7 +4332,7 @@ struct Manifest
         g_diskWriter.Push([path = UcodePath(pixel, hash), code = codeBE, patch, hash] {
             std::error_code ec;
             if (!std::filesystem::exists(path, ec))
-                std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(code.data()), std::streamsize(code.size() * 4));
+                WriteCacheFile(path, code.data(), code.size() * 4);
             if (patch)
                 if (const std::string line = VertexPatch::Line(hash, code); !line.empty())
                     std::ofstream(Path(), std::ios::app) << line << '\n';
@@ -3821,13 +4417,7 @@ struct ShaderOptimizer
                     job.pixel ? "ps_5_1" : "vs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, 0,
                     &code, &errors)))
                 continue; // the unoptimised build stays
-            // Written under a temporary name: a run that reads it never sees half a file.
-            const auto path = ShaderCachePath(job.key, true);
-            auto tmp = path;
-            tmp += ".tmp";
-            std::ofstream(tmp, std::ios::binary).write(static_cast<const char*>(code->GetBufferPointer()), std::streamsize(code->GetBufferSize()));
-            std::error_code ec;
-            std::filesystem::rename(tmp, path, ec);
+            WriteCacheFile(ShaderCachePath(job.key, true), code->GetBufferPointer(), code->GetBufferSize());
             if (const uint32_t n = ++built; n == 1 || n % 100 == 0)
                 Log("renderer: %u shaders optimised in the background", n);
         }
@@ -3899,6 +4489,17 @@ struct ShaderCompiler
                 jobs++;
                 queue.push_back(cs);
             }
+        }
+        cv.notify_one();
+    }
+
+    // Background, never parked: a variant a draw will ask for again (no pop-up while it compiles).
+    void PushQuiet(CompiledShader* cs)
+    {
+        {
+            std::lock_guard lock(mutex);
+            waiting++;
+            background.push_back(cs);
         }
         cv.notify_one();
     }
@@ -3979,8 +4580,7 @@ struct ShaderCompiler
         g_stats.shadersBuilt++;
         if (ms > 200)
             Log("renderer: %s %016llx compiled in %.0f ms (background)", cs.pixel ? "ps" : "vs", (unsigned long long)cs.hash, ms);
-        std::ofstream(ShaderCachePath(cs.cacheKey), std::ios::binary)
-            .write(static_cast<const char*>(cs.code->GetBufferPointer()), std::streamsize(cs.code->GetBufferSize()));
+        WriteCacheFile(ShaderCachePath(cs.cacheKey), cs.code->GetBufferPointer(), cs.code->GetBufferSize());
         if (g_optimizeShaders)
             g_optimizer.Push(cs.cacheKey, cs.pixel, cs.info.hlsl);
         cs.state.store(CompiledShader::Ready, std::memory_order_release);
@@ -4026,6 +4626,7 @@ std::unordered_map<uint64_t, uint64_t> g_psEditAlias; // shader -> alias
 std::unordered_map<uint64_t, std::string> g_psEditExpr; // alias -> the expression it returns
 std::atomic<bool> g_psEdits{ false };
 std::unordered_set<uint64_t> g_psEditEver; // every alias made (kept out of the pipeline manifest)
+std::atomic<bool> g_psEditMade{ false }; // set (under g_psEditMutex) with the first alias, never cleared
 // The debug server's drawstats: draws per (vs, ps) over one frame.
 std::atomic<int> g_drawStats{ 0 }; // 1 armed for the next frame, 2 counting, 0 off
 std::mutex g_drawStatsMutex;
@@ -4033,6 +4634,10 @@ std::map<std::pair<uint64_t, uint64_t>, uint32_t> g_drawStatsCounts;
 std::map<std::pair<uint64_t, uint64_t>, uint64_t> g_drawStatsVertices;
 bool IsPsEditAlias(uint64_t hash)
 {
+    // Asked several times a draw and edits are rare: no lock until one is made. A draw only holds an alias
+    // from PsEditAlias, which took the mutex the flag was set under, so it sees the flag.
+    if (!g_psEditMade.load(std::memory_order_relaxed) && !g_sw_REGPU_PS_EDIT_LOCK)
+        return false;
     std::lock_guard lock(g_psEditMutex);
     return g_psEditEver.count(hash) != 0;
 }
@@ -4047,18 +4652,19 @@ uint64_t PsEditAlias(uint64_t hash)
 
 const CompiledShader& GetShaderLocked(uint64_t hash, const std::vector<uint32_t>& codeBE, bool pixel, bool background);
 // Shaders are never removed: each thread remembers the ones it looked up (no lock per draw).
+// Neighbouring draws mostly use the same shaders: a small direct-mapped table in front of each thread's
+// map (its lookups were ~0.7% of the command processor). Shaders are never removed: an entry never goes stale.
+struct RecentShader
+{
+    uint64_t hash = 0;
+    const CompiledShader* cs = nullptr;
+};
+thread_local RecentShader t_recentShaders[64];
+inline RecentShader& RecentShaderSlot(uint64_t hash) { return t_recentShaders[(hash ^ (hash >> 17)) & 63]; }
 const CompiledShader& GetShader(uint64_t hash, const std::vector<uint32_t>& codeBE, bool pixel, bool background = false)
 {
     thread_local std::unordered_map<uint64_t, const CompiledShader*> known;
-    // Neighbouring draws mostly use the same shaders: a small direct-mapped table in front of the map
-    // (its lookups were ~0.7% of the command processor).
-    struct Recent
-    {
-        uint64_t hash = 0;
-        const CompiledShader* cs = nullptr;
-    };
-    thread_local Recent recent[64];
-    Recent& r = recent[(hash ^ (hash >> 17)) & 63];
+    RecentShader& r = RecentShaderSlot(hash);
     const CompiledShader* found = r.hash == hash ? r.cs : nullptr;
     if (!found)
         if (auto it = known.find(hash); it != known.end())
@@ -4077,6 +4683,17 @@ const CompiledShader& GetShader(uint64_t hash, const std::vector<uint32_t>& code
     known.emplace(hash, &cs);
     r = { hash, &cs };
     return cs;
+}
+
+// In g_r.shaders? One this thread has looked up is there for good (GetShaderLocked only adds), so the
+// draw's "unseen shader" check skips the map for those. REGPU_SHADER_MAP_ONLY=1: the map every time (A/B).
+LiveSwitch g_sw_REGPU_SHADER_MAP_ONLY("REGPU_SHADER_MAP_ONLY");
+bool ShaderInMap(uint64_t hash)
+{
+    const RecentShader& hot = RecentShaderSlot(hash);
+    if (hot.cs && hot.hash == hash && !g_sw_REGPU_SHADER_MAP_ONLY)
+        return true;
+    return g_r.shaders.find(hash) != g_r.shaders.end();
 }
 
 const CompiledShader& GetShaderLocked(uint64_t hash, const std::vector<uint32_t>& codeBE, bool pixel, bool background)
@@ -4133,6 +4750,8 @@ const CompiledShader& GetShaderLocked(uint64_t hash, const std::vector<uint32_t>
                 cs.info.constantsUsed = base.info.constantsUsed; // same ALU code
                 cs.info.constantMask = base.info.constantMask;
                 cs.info.interpolatorsWritten = base.info.interpolatorsWritten;
+                cs.info.readsBools = base.info.readsBools; // same control flow
+                cs.info.readsLoops = base.info.readsLoops;
                 cs.info.vertexFetchLayout = std::move(layout.vertexFetchLayout);
                 cs.info.vertexFetchConstants = std::move(layout.vertexFetchConstants);
                 cs.cacheKey = base.cacheKey;
@@ -4289,6 +4908,11 @@ const CompiledShader& GetShaderLocked(uint64_t hash, const std::vector<uint32_t>
             Log("debug: ps alias %016llx returns %s", (unsigned long long)hash, expr.c_str());
         }
     }
+    // The debug edits above and the host's shader rewrite can read any constant: give those shaders the
+    // bool and loop constants.
+    if (regpu::GetHost().rewriteShader || getenv("REGPU_DEBUG_VS") || getenv("REGPU_DEBUG_PS") || getenv("REGPU_DEBUG_PS_ALL") ||
+        g_psEdits.load(std::memory_order_relaxed))
+        cs.info.readsBools = cs.info.readsLoops = true;
     cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), pixel ? 1 : 2);
     if (auto b = g_bytecode.find(cs.cacheKey); b != g_bytecode.end())
     {
@@ -4328,12 +4952,12 @@ std::string MotionVariant(const std::string& hlsl, bool pixel)
         return true;
     };
     if (!replace("    float4 vwide;\n};", "    float4 vwide;\n    float4 vjitter;\n};\ncbuffer VSPrevious : register(b2)\n{\n    float4 vcPrev[256];\n};") ||
-        !replace("    float2 pcoord : TEXCOORD16; // point sprite coordinate\n",
-            "    float2 pcoord : TEXCOORD16; // point sprite coordinate\n    float4 mcur : TEXCOORD17;\n    float4 mprev : TEXCOORD18;\n"))
+        !replace("    float3 pcoord : TEXCOORD16; // point sprite coordinate; z the wide squeeze (below)\n",
+            "    float3 pcoord : TEXCOORD16; // point sprite coordinate; z the wide squeeze (below)\n    float4 mcur : TEXCOORD17;\n    float4 mprev : TEXCOORD18;\n"))
         return {};
     if (pixel)
     {
-        if (!replace("float4 main(VSOut input) : SV_Target0\n{", "struct PSMotionOut { float4 c : SV_Target0; float2 mv : SV_Target1; };\n"
+        if (!replace("float4 main(VSOut input) : SV_Target0\n{", "struct PSMotionOut { float4 c : SV_Target0; float2 mv : SV_Target1; float reactive : SV_Target2; };\n"
                                                                     "PSMotionOut main(VSOut input)\n{"))
             return {};
         const size_t at = h.rfind("    return oC[0];\n}");
@@ -4344,6 +4968,10 @@ std::string MotionVariant(const std::string& hlsl, bool pixel)
             "    motionOut.c = oC[0];\n"
             "    float2 cur = input.mcur.xy / input.mcur.w, prev = input.mprev.xy / input.mprev.w;\n"
             "    motionOut.mv = (prev - cur) * float2(0.5, -0.5);\n"
+            // The reactive mask: how much this draw covers: its alpha (scaled by mcur.z, set for draws that blend
+            // by their alpha) or its brightness (by mprev.z, for the others: additive light). Both are 0 unless
+            // the draw is dynamic geometry (see Upscale::reactive).
+            "    motionOut.reactive = saturate(input.mcur.z * oC[0].a + input.mprev.z * max(oC[0].r, max(oC[0].g, oC[0].b)));\n"
             "    return motionOut;\n}");
         return h;
     }
@@ -4379,7 +5007,9 @@ std::string MotionVariant(const std::string& hlsl, bool pixel)
         "        GuestVSPrev(e, q, qo, qpts);\n"
         "        r.mprev = ToClip(q, pointOffset);\n"
         "    }\n"
-        "    r.pos.xy += vjitter.xy * r.pos.w;\n");
+        "    r.pos.xy += vjitter.xy * r.pos.w;\n"
+        "    r.mcur.z = vjitter.z;\n" // (the pixel shader uses xy and w only of these two: their z carry the reactive scales)
+        "    r.mprev.z = vjitter.w;\n");
     h.insert(mainAt, fn);
     // VSOut members the original code never sets.
     return h;
@@ -4428,100 +5058,87 @@ const CompiledShader* MotionShaderLookup(const CompiledShader& base)
         g_bytecode.emplace(cs.cacheKey, cs.code);
         return &cs;
     }
-    g_compiler.Push(&cs, false);
+    // Not urgent: as urgent jobs they made any hold wait for every variant (FM2's first FSR 3 race on an FX-8350
+    // froze for most of a minute: ~130 variants at 2 s each). REGPU_MOTION_URGENT=1: as before.
+    static const bool urgent = getenv("REGPU_MOTION_URGENT") != nullptr;
+    if (urgent)
+        g_compiler.Push(&cs, false);
+    else
+        g_compiler.PushQuiet(&cs);
     return &cs;
 }
 
-// Early depth: every translated pixel shader carries the alpha test as a discard, even where the draw has
-// the test off, and a shader that may discard cannot write depth before it runs: hidden pixels are shaded
-// until something nearer is drawn, and in VR at 5K per eye that is the largest cost left (forced on for
-// every shader: 74-80 -> 86-88 FPS at 5120, but with alpha-tested holes filled in). So a variant with the
-// alpha test taken out and [earlydepthstencil] on, used only by draws with the test off (EarlyDepthFor).
-// Empty for a shader that can still discard (a kill instruction) or writes its own depth.
-std::string EarlyDepthVariant(const std::string& hlsl)
+// REGPU_SPLIT_ALPHA_TEST (from FM3-ReGPU via FM2; REGPU_NO_SPLIT_ALPHA_TEST=1 live = off): draws with the alpha test off use a
+// variant of their pixel shader without the run-time alpha test (the `switch (pinfo.x)` ending in `discard`). A
+// shader that may discard can lose early depth rejection on PC GPUs, so hidden pixels run the whole shader; Xenos
+// tests alpha in fixed function after the shader. The guest's own kill instructions stay in both. Key flag 8.
+std::string NoKillVariant(const std::string& hlsl)
 {
+    const std::string start = "    switch (pinfo.x)\n    {\n", end = "    }\n";
+    const size_t a = hlsl.find(start);
+    if (a == std::string::npos || hlsl.find(start, a + 1) != std::string::npos)
+        return {};
+    const size_t b = hlsl.find(end, a);
+    if (b == std::string::npos)
+        return {};
     std::string h = hlsl;
-    const std::string head = "float4 main(VSOut input) : SV_Target0\n{";
-    const size_t at = h.find(head);
-    if (at == std::string::npos)
-        return {};
-    h.insert(at, "[earlydepthstencil]\n");
-    const std::string test = "    switch (pinfo.x)\n    {\n";
-    const size_t start = h.find(test);
-    const size_t end = start == std::string::npos ? start : h.find("\n    }\n", start);
-    if (end == std::string::npos)
-        return {};
-    h.erase(start, end + 7 - start);
-    const size_t dither = h.find("    if (pinfo.z & 64u) {");
-    const size_t ditherEnd = dither == std::string::npos ? dither : h.find('\n', dither);
-    if (ditherEnd == std::string::npos)
-        return {};
-    h.erase(dither, ditherEnd + 1 - dither);
-    return h.find("discard") == std::string::npos ? h : std::string{};
+    h.erase(a, b + end.size() - a);
+    // The alpha-to-mask dither discards too, and these draws have it off: left in, the variant still "may
+    // discard" and lost the early depth write it exists for. REGPU_KEEP_MASK_DISCARD=1: left in, as before.
+    static const bool keepMask = getenv("REGPU_KEEP_MASK_DISCARD") != nullptr;
+    if (const size_t m = h.find("    if (pinfo.z & 64u) {", a); !keepMask && m != std::string::npos)
+        h.erase(m, h.find('\n', m) + 1 - m);
+    return h;
 }
 
-std::unordered_map<uint64_t, std::unique_ptr<CompiledShader>> g_earlyShaders;
-
-// The early-depth variant of a pixel shader, once compiled (the plain shader draws until then).
-const CompiledShader* EarlyDepthShader(const CompiledShader& base)
+std::unordered_map<uint64_t, std::unique_ptr<CompiledShader>> g_noKillShaders;
+// The variant (its compile queued on first use unless the shader cache has it); may be pending or failed.
+// The base shader must be ready (its HLSL). Called with g_shaderMutex held.
+const CompiledShader* NoKillVariantOf(const CompiledShader& base)
 {
-    if (base.earlyLooked)
-        return base.early && base.early->IsReady() ? base.early : nullptr;
-    if (!base.IsReady())
-        return nullptr;
-    base.earlyLooked = true;
+    if (const CompiledShader* k = base.noKill)
+        return k;
     const CompiledShader& source = base.hlslSource ? *base.hlslSource : base;
-    auto [it, inserted] = g_earlyShaders.try_emplace(source.cacheKey);
+    auto [it, inserted] = g_noKillShaders.try_emplace(source.cacheKey);
     if (inserted)
     {
-        std::string hlsl = EarlyDepthVariant(source.info.hlsl);
-        if (hlsl.empty())
-            return nullptr; // (the entry stays empty: this shader has no variant)
         it->second = std::make_unique<CompiledShader>();
         CompiledShader& cs = *it->second;
         cs.hash = source.hash;
         cs.pixel = true;
+        cs.ucodeBE = source.ucodeBE;
         cs.info = source.info;
-        cs.info.hlsl = std::move(hlsl);
-        cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), 3);
-        if (auto b = g_bytecode.find(cs.cacheKey); b != g_bytecode.end())
+        cs.info.hlsl = NoKillVariant(source.info.hlsl);
+        if (cs.info.hlsl.empty())
         {
-            cs.code = b->second;
-            cs.state = CompiledShader::Ready;
-        }
-        else if (LoadCachedBytecode(cs))
-        {
-            cs.state = CompiledShader::Ready;
-            g_bytecode.emplace(cs.cacheKey, cs.code);
+            LOG_ONCE("renderer: no alpha-test-free variant for ps %016llx", (unsigned long long)source.hash);
+            cs.state = CompiledShader::Failed;
         }
         else
-            g_compiler.Push(&cs, false);
+        {
+            cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), 1);
+            if (auto b = g_bytecode.find(cs.cacheKey); b != g_bytecode.end())
+            {
+                cs.code = b->second;
+                cs.state = CompiledShader::Ready;
+            }
+            else if (std::ifstream in{ ShaderCachePath(cs.cacheKey), std::ios::binary | std::ios::ate })
+            {
+                const auto size = size_t(in.tellg());
+                if (size && SUCCEEDED(D3DCreateBlob(size, &cs.code)))
+                {
+                    in.seekg(0);
+                    in.read(static_cast<char*>(cs.code->GetBufferPointer()), std::streamsize(size));
+                    cs.state = CompiledShader::Ready;
+                    g_bytecode.emplace(cs.cacheKey, cs.code);
+                }
+            }
+            if (!cs.IsReady())
+                g_compiler.PushQuiet(&cs);
+        }
     }
-    base.early = it->second.get();
-    return base.early && base.early->IsReady() ? base.early : nullptr;
-}
-
-// The variant this draw can use: it writes depth, with neither the alpha test nor alpha to mask on.
-// VR only for now (REGPU_EARLY_DEPTH=1: flat too). REGPU_NO_EARLY_DEPTH=1: off.
-const CompiledShader* EarlyDepthFor(const CompiledShader& ps)
-{
-    static LiveSwitch off("REGPU_NO_EARLY_DEPTH");
-    static const bool flat = getenv("REGPU_EARLY_DEPTH") != nullptr;
-    if (off || !(flat || vr::Enabled()))
-        return nullptr;
-    const uint32_t depthControl = gpureg::Get(RB_DEPTHCONTROL);
-    if ((depthControl & 6) != 6)
-        return nullptr;
-    static uint64_t writing = 0, used = 0;
-    const bool show = ++writing % 10000000 == 0;
-    if (show)
-        Log("early depth: %llu of %llu depth-writing draws", (unsigned long long)used, (unsigned long long)writing);
-    const uint32_t colorControl = gpureg::Get(RB_COLORCONTROL);
-    if ((colorControl & 16) || ((colorControl & 8) && (colorControl & 7) != 7))
-        return nullptr;
-    const CompiledShader* early = EarlyDepthShader(ps);
-    used += early != nullptr;
-    return early;
+    base.noKill = it->second.get();
+    return base.noKill;
 }
 
 D3D12_BLEND Blend(uint32_t f)
@@ -4820,10 +5437,17 @@ struct PipelinePool
     }
 };
 
-std::shared_ptr<PipelineEntry> EnsurePipeline(const CompiledShader& vs, const CompiledShader& ps, const PipelineKey& key)
+std::shared_ptr<PipelineEntry> EnsurePipeline(const CompiledShader& vs, const CompiledShader& psIn, const PipelineKey& key)
 {
     if (auto it = g_r.pipelines.find(key); it != g_r.pipelines.end())
         return it->second;
+    // Flag 8 (no alpha test): the manifest and re-warms pass the base pixel shader; use its variant when that
+    // is ready, else the base (the same picture, as pinfo.x is 7 for these draws, just no gain).
+    const CompiledShader* psUse = &psIn;
+    if ((key.flags & 8) && psIn.IsReady() && psIn.noKill != &psIn)
+        if (const CompiledShader* k = NoKillVariantOf(psIn); k && k != &psIn && k->IsReady())
+            psUse = k;
+    const CompiledShader& ps = *psUse;
     const uint32_t blend = key.blend, depth = key.depth;
     const uint32_t mask = (key.stencilMaskMode >> 24) & 0xF, mode = (key.stencilMaskMode >> 28) & 7, stencil = key.stencilMaskMode & 0xFFFFFF;
     const bool alphaToMask = key.flags & 1, cullable = (key.flags >> 1) & 1;
@@ -4907,13 +5531,24 @@ std::shared_ptr<PipelineEntry> EnsurePipeline(const CompiledShader& vs, const Co
     if (motion)
     {
         pd.pRootSignature = g_r.motionRootSignature.Get();
-        pd.NumRenderTargets = 2;
+        pd.NumRenderTargets = 3;
         pd.RTVFormats[1] = DXGI_FORMAT_R16G16_FLOAT;
+        pd.RTVFormats[2] = DXGI_FORMAT_R8_UNORM;
         pd.BlendState.IndependentBlendEnable = TRUE;
         auto& mv = pd.BlendState.RenderTarget[1];
         mv = D3D12_RENDER_TARGET_BLEND_DESC{};
         // Blended draws (glass, smoke) keep the motion of what is behind them.
         mv.RenderTargetWriteMask = rt.BlendEnable ? 0 : D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN;
+        // The reactive mask (Upscale::reactive): blended draws keep the larger of what is there and what they
+        // write. Opaque draws leave it alone: the dynamic blended draws come late in a scene, and a full-screen
+        // opaque pass after them would otherwise wipe it.
+        auto& re = pd.BlendState.RenderTarget[2];
+        re = D3D12_RENDER_TARGET_BLEND_DESC{};
+        re.BlendEnable = TRUE;
+        re.SrcBlend = re.SrcBlendAlpha = D3D12_BLEND_ONE;
+        re.DestBlend = re.DestBlendAlpha = D3D12_BLEND_ONE;
+        re.BlendOp = re.BlendOpAlpha = D3D12_BLEND_OP_MAX;
+        re.RenderTargetWriteMask = rt.BlendEnable ? D3D12_COLOR_WRITE_ENABLE_RED : 0;
     }
     auto entry = std::make_shared<PipelineEntry>();
     g_r.pipelines[key] = entry;
@@ -4921,8 +5556,7 @@ std::shared_ptr<PipelineEntry> EnsurePipeline(const CompiledShader& vs, const Co
     {
         g_manifest.RecordShader(false, key.vs, vs.ucodeBE);
         g_manifest.RecordShader(true, key.ps, ps.ucodeBE);
-        if (!(key.flags & 0x400)) // (early depth: its shader is not the one the key names; built when first drawn)
-            g_manifest.RecordPipeline(key);
+        g_manifest.RecordPipeline(key);
     }
     static PipelinePool pool;
     char label[64];
@@ -5035,7 +5669,18 @@ std::chrono::steady_clock::time_point g_lastLongHold{}; // end of the last hold 
 bool GameSettled()
 {
     static LiveSwitch never("REGPU_NO_SETTLED_SKIP");
-    return !never && g_lastLongHold.time_since_epoch().count() != 0 && std::chrono::steady_clock::now() - g_lastLongHold > std::chrono::seconds(4);
+    if (never || g_lastLongHold.time_since_epoch().count() == 0)
+        return false;
+    // Asked for every draw: once settled, stays so until the next hold (reading the clock per
+    // draw was ~1% of the command processor on the FX-8350)
+    thread_local std::chrono::steady_clock::time_point settledHold{};
+    const auto hold = g_lastLongHold;
+    if (hold == settledHold)
+        return true;
+    if (std::chrono::steady_clock::now() - hold <= std::chrono::seconds(4))
+        return false;
+    settledHold = hold;
+    return true;
 }
 
 // Set by the draw: a rectangle list without textures (a clear, a stencil reset, a mask fill).
@@ -5073,7 +5718,7 @@ bool SkippableDraw(bool depthOnly, uint32_t blend)
 }
 
 ID3D12PipelineState* GetPipeline(const CompiledShader& vs, const CompiledShader& ps, bool depthOnly, bool cullable, bool motion = false, bool stripCut = false,
-    bool coverage = false, bool early = false)
+    bool coverage = false, bool noKill = false)
 {
     PipelineKey key = MakePipelineKey(C().vsHash, C().psHash, depthOnly, cullable);
     if (coverage)
@@ -5087,8 +5732,8 @@ ID3D12PipelineState* GetPipeline(const CompiledShader& vs, const CompiledShader&
         key.flags |= 4;
     if (stripCut)
         key.flags |= 0x100; // strips restart at index 0xFFFF (DrawImpl)
-    if (early)
-        key.flags |= 0x400; // the early-depth pixel shader
+    if (noKill)
+        key.flags |= 8; // the pixel shader's variant without the alpha test (NoKillVariantOf)
     thread_local std::unordered_map<PipelineKey, ID3D12PipelineState*, PipelineKeyHash> ready; // (cleared when the pipelines are replaced: g_pipelineGen)
     // Runs of draws share a pipeline: the last one's answer first, before the map.
     thread_local PipelineKey lastKey{};
@@ -5102,10 +5747,31 @@ ID3D12PipelineState* GetPipeline(const CompiledShader& vs, const CompiledShader&
     }
     if (lastPso && memcmp(&key, &lastKey, sizeof(key)) == 0)
         return lastPso;
+    // Then a direct-mapped copy of what the map holds: draws mostly repeat a recent pipeline, and the map's
+    // node hop was most of GetPipeline's ~2% of the command processor (measured on FM2).
+    // REGPU_PIPELINE_MAP_ONLY=1 (live): the map alone (A/B).
+    struct Recent
+    {
+        PipelineKey key{};
+        ID3D12PipelineState* pso = nullptr;
+        uint32_t gen = ~0u;
+    };
+    thread_local Recent recent[128];
+    static LiveSwitch pipelineMapOnly("REGPU_PIPELINE_MAP_ONLY");
+    const bool useRecent = !pipelineMapOnly;
+    Recent& hot = recent[size_t(uint64_t(PipelineKeyHash{}(key)) * 0x9E3779B97F4A7C15ull >> 57)];
+    if (useRecent && hot.pso && hot.gen == gen && memcmp(&hot.key, &key, sizeof(key)) == 0)
+    {
+        lastKey = key;
+        lastPso = hot.pso;
+        return hot.pso;
+    }
     if (auto r = ready.find(key); r != ready.end())
     {
         lastKey = key;
         lastPso = r->second;
+        if (useRecent)
+            hot = { key, r->second, gen };
         return r->second;
     }
     std::shared_ptr<PipelineEntry> entry;
@@ -5119,12 +5785,17 @@ ID3D12PipelineState* GetPipeline(const CompiledShader& vs, const CompiledShader&
         if (it != g_r.pipelines.end() && it->second->state.load(std::memory_order_acquire) == 1)
         {
             ready.emplace(key, it->second->pso.Get());
+            if (useRecent)
+                hot = { key, it->second->pso.Get(), gen };
             return it->second->pso.Get();
         }
         entry = EnsurePipeline(vs, ps, key);
     }
-    if (early)
-        return nullptr; // builds in the background; the plain pipeline draws until then
+    // A motion pipeline is never waited for: the draw uses its plain pipeline (no motion) until this one is built
+    // (REGPU_MOTION_URGENT=1: waited for, as before).
+    static const bool motionWaits = getenv("REGPU_MOTION_URGENT") != nullptr;
+    if (motion && !motionWaits && entry->state.load(std::memory_order_acquire) != 1)
+        return nullptr;
     if (SkippableDraw(depthOnly, key.blend) && entry->state.load(std::memory_order_acquire) == 0)
     {
         g_skippedPipeline++;
@@ -5133,12 +5804,18 @@ ID3D12PipelineState* GetPipeline(const CompiledShader& vs, const CompiledShader&
     g_waitWhat = depthOnly ? "pipeline (depth only)" : "pipeline";
     g_waitBlend = key.blend;
     const auto waitStart = g_perfTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    ID3D12PipelineState* pso = WaitForPipeline(entry, PlainRectMustDraw());
+    // A draw that gets here unbuilt was judged unskippable above, so it waits even with REGPU_ASYNC_PIPELINES
+    // (without this, async dropped opaque one-time draws too: a render-to-texture that runs once, such as a
+    // baked texture, stayed black for good). REGPU_ASYNC_DROP_UNSKIPPABLE=1: dropped, as before.
+    static LiveSwitch dropUnskippable("REGPU_ASYNC_DROP_UNSKIPPABLE");
+    ID3D12PipelineState* pso = WaitForPipeline(entry, PlainRectMustDraw() || !dropUnskippable);
     if (g_perfTiming)
         if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count(); ms > 2.0)
             Log("perf: GetPipeline waited %.1f ms for pipeline %016llx/%016llx (state was %d)", ms, (unsigned long long)key.vs, (unsigned long long)key.ps, 0);
     return pso;
 }
+
+const ResolvedTexture* ResolvedFor(const TextureFetch& fetch);
 
 // Cube textures: six faces, each a padded 2D slice. Faces the title rendered
 // and resolved (dynamic reflections) are copied from their host textures every
@@ -5242,10 +5919,19 @@ ID3D12Resource* GetCubeTexture(const TextureFetch& fetch, DXGI_FORMAT& format)
     // Faces the title resolved into?
     const ResolvedTexture* faces[6]{};
     bool resolved = false;
-    for (uint32_t i = 0; i < 6; i++)
+    // A compressed cube is never a resolve (the console can't resolve to DXT): a DXT5 reflection cube that landed
+    // where an old render target was resolved reflected that (FM2 report #56). REGPU_OLD_CUBE_FACES=1: any format.
+    static LiveSwitch oldCubeFaces("REGPU_OLD_CUBE_FACES");
+    const char* cubeFormat = TextureFormatName(fetch.Format());
+    const bool compressed = !oldCubeFaces && cubeFormat &&
+        (strncmp(cubeFormat, "DXT", 3) == 0 || strncmp(cubeFormat, "DXN", 3) == 0 || strncmp(cubeFormat, "CTX", 3) == 0);
+    for (uint32_t i = 0; i < 6 && !compressed; i++)
     {
-        // (Through the stale check: a face address the title reused for a texture of its own.)
-        const ResolvedTexture* r = ResolveCurrent(fetch.Address() + i * stride);
+        // ResolvedFor: never for a compressed cube, and not once the title has reused the memory (a DXT5
+        // reflection cube landing on an old resolve reflected that resolve).
+        TextureFetch face = fetch;
+        face.dwords[1] = (face.dwords[1] & 0xFFF) | ((fetch.Address() + i * stride) & 0xFFFFF000);
+        const ResolvedTexture* r = ResolvedFor(face);
         if (r && r->format != DXGI_FORMAT_R32_FLOAT && r->width >= w && r->height >= h)
         {
             faces[i] = r;
@@ -5753,11 +6439,13 @@ ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format,
         return cached.resource.Get();
     }
     cached.checkedFrame = g_r.frame;
-    // DXT formats stay compressed on the GPU (BC1-BC4): no decode, a quarter to an eighth of
-    // the upload. D3D12 needs block-aligned sizes; others are decoded to RGBA8.
+    // DXT formats stay compressed on the GPU (BC1-BC5), and R16/half-float data stays native.
+    // D3D12 needs block-aligned sizes for BC; other formats are decoded to RGBA8.
     LiveSwitch &noNativeBC = g_sw_REGPU_NO_NATIVE_BC;
+    static LiveSwitch noNativeR16("REGPU_NO_NATIVE_R16");
     const uint32_t kind = TextureBCKind(fetch.Format());
-    const uint32_t bc = !noNativeBC && ((w % 4 == 0 && h % 4 == 0) || kind == 6) && !forceDecode ? kind : 0;
+    const uint32_t bc = !noNativeBC && !(kind == 7 && noNativeR16) &&
+        ((w % 4 == 0 && h % 4 == 0) || kind >= 6) && !forceDecode ? kind : 0;
     const uint8_t* source;
     size_t sourceBytes, hashStride;
     TextureHashSpan(fetch, w, h, source, sourceBytes, hashStride);
@@ -5809,10 +6497,10 @@ ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format,
     if (bc)
     {
         static const DXGI_FORMAT bcFormats[] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC3_UNORM,
-            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT };
+            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_UNORM };
         const DXGI_FORMAT bcFormat = bcFormats[bc];
-        // Kind 6 (16_16_16_16_FLOAT) is uncompressed: blocks of one texel, 8 bytes.
-        const uint32_t blockBytes = bc == 1 || bc == 4 || bc == 6 ? 8 : 16, bs = bc == 6 ? 1 : 4;
+        // Kinds 6 and 7 are uncompressed: one-texel blocks of 8 or 2 bytes.
+        const uint32_t blockBytes = bc == 7 ? 2 : bc == 1 || bc == 4 || bc == 6 ? 8 : 16, bs = bc >= 6 ? 1 : 4;
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -6605,9 +7293,10 @@ void EnsureResolved(ResolvedTexture& dest, uint32_t width, uint32_t height, uint
 }
 
 // destRange: the destination's fixed-point range after the scale (the 16-bit integer range for the
-// 16-bit fixed formats); null none.
+// 16-bit fixed formats); null none. destRow: the image row the surface's rect lands at (0: its own
+// row; a band of a taller image lands destRow rows down).
 void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXGI_FORMAT format, const D3D12_RECT& rect, float scale, bool swapRB = false,
-    const float* destRange = nullptr, uint32_t toGamma = 0)
+    const float* destRange = nullptr, uint32_t toGamma = 0, LONG destRow = 0)
 {
     // REGPU_FREEZE_RESOLVES=<hex base>[,<hex base>...]: those images keep what they hold, later resolves
     // to them are skipped (debug: does a flicker come from an image's redraws?). Read every resolve, so
@@ -6651,8 +7340,8 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     if (dest.frame != g_r.frame && (baselineEveryFrame || !continuing))
         NoteResolvedMemory(base, dest);
     dest.frame = g_r.frame;
-    dest.serial = ++g_resolveSerial;
-    const D3D12_RECT sr{ rect.left, rect.top, std::min<LONG>(rect.right, width), std::min<LONG>(rect.bottom, height) };
+    // The image rectangle written (the surface's rect, destRow rows down).
+    const D3D12_RECT sr{ rect.left, rect.top + destRow, std::min<LONG>(rect.right, width), std::min<LONG>(rect.bottom + destRow, height) };
     FrameResources& f = Frame();
     if (sr.right <= sr.left || sr.bottom <= sr.top || f.descriptorsUsed >= kDescriptorsPerFrame)
         return;
@@ -6712,10 +7401,11 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     C().list->SetGraphicsRootSignature(g_r.blitRootSignature.Get());
     C().list->SetPipelineState(pso);
     C().list->SetGraphicsRootDescriptorTable(0, Gpu(g_r.srvHeap.Get(), slot, g_r.srvStride));
-    const uint32_t blitConstants[6] = { std::bit_cast<uint32_t>(scale), uint32_t(swapRB), uint32_t(destRange != nullptr),
-        std::bit_cast<uint32_t>(destRange ? destRange[0] : 0.0f), std::bit_cast<uint32_t>(destRange ? destRange[1] : 0.0f), uint32_t(toGamma) };
-    C().list->SetGraphicsRoot32BitConstants(1, 6, blitConstants, 0);
-    C().list->SetGraphicsRoot32BitConstants(1, 1, &eye, 6);
+    const uint32_t blitConstants[7] = { std::bit_cast<uint32_t>(scale), uint32_t(swapRB), uint32_t(destRange != nullptr),
+        std::bit_cast<uint32_t>(destRange ? destRange[0] : 0.0f), std::bit_cast<uint32_t>(destRange ? destRange[1] : 0.0f), uint32_t(toGamma),
+        uint32_t(HostY(destRow)) };
+    C().list->SetGraphicsRoot32BitConstants(1, 7, blitConstants, 0);
+    C().list->SetGraphicsRoot32BitConstants(1, 1, &eye, 7);
     // Width and height stay in game pixels (the size the title knows); the texture and the
     // rectangle are scaled.
     const D3D12_VIEWPORT vp{ 0, 0, float(hostWidth), float(hostHeight), 0, 1 };
@@ -6723,6 +7413,7 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     C().list->RSSetViewports(1, &vp);
     C().list->RSSetScissorRects(1, &hostRect);
     C().list->DrawInstanced(3, 1, 0, 0);
+    dest.serial = ++g_resolveSerial;
     // Depth resolves also keep the guest's D24S8 words (RGBA8: stencil, depth low to high byte), for
     // fetches of the depth image with a colour format: FH1's speed blur reads the stencil that way to
     // pick each pixel's reprojection, and with depth alone every pixel took object 0's and the whole
@@ -6834,11 +7525,18 @@ bool TemporalInit()
             return false;
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 1;
+        hd.NumDescriptors = 2;
         if (FAILED(g_r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_upscale.motionRtvHeap))))
             return false;
         g_upscale.motionRtv = g_upscale.motionRtvHeap->GetCPUDescriptorHandleForHeapStart();
         g_r.device->CreateRenderTargetView(g_upscale.motion.Get(), nullptr, g_upscale.motionRtv);
+        td.Format = cv.Format = DXGI_FORMAT_R8_UNORM;
+        if (FAILED(g_r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv,
+                IID_PPV_ARGS(&g_upscale.reactive))))
+            return false;
+        g_upscale.reactiveRtv = g_upscale.motionRtv;
+        g_upscale.reactiveRtv.ptr += g_r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        g_r.device->CreateRenderTargetView(g_upscale.reactive.Get(), nullptr, g_upscale.reactiveRtv);
         td.Format = DXGI_FORMAT_R32_FLOAT;
         td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         if (FAILED(g_r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
@@ -6853,8 +7551,16 @@ void CopySceneDepth(const D3D12_RECT& gameRect)
 {
     const D3D12_RECT r = ToHost(gameRect);
     FrameResources& f = Frame();
-    if (!g_upscale.depth || !C().depth || r.right <= r.left || r.bottom <= r.top || f.descriptorsUsed + 2 > kDescriptorsPerFrame)
+    if (!g_upscale.depth || !C().depth)
+    {
+        g_tstat.depthNoTarget++;
         return;
+    }
+    if (r.right <= r.left || r.bottom <= r.top || f.descriptorsUsed + 2 > kDescriptorsPerFrame)
+    {
+        g_tstat.depthEmpty++;
+        return;
+    }
     const UINT slots = f.descriptorBase + f.descriptorsUsed;
     f.descriptorsUsed += 2;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -6888,6 +7594,7 @@ void CopySceneDepth(const D3D12_RECT& gameRect)
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     C().list->ResourceBarrier(1, &b);
     g_drawState.Invalidate(); // the compute pipeline replaced the draw's
+    g_tstat.depthCopies++;
 }
 
 float Halton(uint32_t index, uint32_t base)
@@ -6904,6 +7611,26 @@ float Halton(uint32_t index, uint32_t base)
 // Start of a temporal frame: jitter, a cleared motion target, the next constants map.
 void BeginTemporalFrame()
 {
+    g_tstat.frames++;
+    g_upscale.cutSamples = g_upscale.cutHits = 0;
+    static auto statsLogged = std::chrono::steady_clock::now();
+    if (const auto now = std::chrono::steady_clock::now(); now - statsLogged >= std::chrono::seconds(1))
+    {
+        statsLogged = now;
+        auto take = [](std::atomic<uint32_t>& v) { return v.exchange(0); };
+        const uint32_t frames = take(g_tstat.frames), draws = take(g_tstat.draws), edram4 = take(g_tstat.edram4), wide = take(g_tstat.widePass),
+            want = take(g_tstat.wantMotion), missing = take(g_tstat.shaderMissing), notReady = take(g_tstat.shaderNotReady), noPso = take(g_tstat.noPipeline),
+            motion = take(g_tstat.motion), known = take(g_tstat.known), resolves = take(g_tstat.resolves), fullWidth = take(g_tstat.resolveFullWidth),
+            done = take(g_tstat.sceneDone), evaluated = take(g_tstat.evaluated), copies = take(g_tstat.depthCopies), noTarget = take(g_tstat.depthNoTarget),
+            empty = take(g_tstat.depthEmpty), cuts = take(g_tstat.cuts), cutSamples = take(g_tstat.cutSamples), cutHits = take(g_tstat.cutHits);
+        static LiveSwitch stats("REGPU_TEMPORAL_STATS");
+        if (stats)
+            Log("temporal: %u frames: scene draws %u (edram mode 4: %u, wide pass: %u, want motion: %u; motion shader missing %u, not ready %u, no pipeline %u; "
+                "writing motion %u, known from last frame %u); colour resolves %u (full width %u), scenes done %u (upscaler ran %u), depth copies %u (skipped: no target %u, empty %u); "
+                "camera cuts %u (%u of %u sampled transforms turned)",
+                frames, draws, edram4, wide, want, missing, notReady, noPso, motion, known, resolves, fullWidth, done, evaluated, copies, noTarget, empty,
+                cuts, cutHits, cutSamples);
+    }
     g_upscale.renderWidth = uint32_t(std::lround(OutputWidth() * double(g_sceneScale)));
     g_upscale.renderHeight = uint32_t(std::lround(OutputHeight() * double(g_sceneScale)));
     // Phases: 8 per pixel of upscale area (DLSS guidance), at most 64.
@@ -6921,6 +7648,7 @@ void BeginTemporalFrame()
         std::erase_if(g_upscale.constants, [](const auto& e) { return e.second.frame + 2 < g_upscale.constantsFrame; });
     const float zero[4] = {};
     C().list->ClearRenderTargetView(g_upscale.motionRtv, zero, 0, nullptr);
+    C().list->ClearRenderTargetView(g_upscale.reactiveRtv, zero, 0, nullptr);
 }
 
 void UpscaleResolved(uint32_t base);
@@ -6936,7 +7664,10 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
         return false;
     ResolvedTexture& dest = it->second;
     if (dest.format != DXGI_FORMAT_R8G8B8A8_UNORM && dest.format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+    {
+        LOG_ONCE("upscale: the scene image's format %d is not one the temporal upscalers take (FSR 1 instead)", int(dest.format));
         return false;
+    }
     const ComPtr<ID3D12Resource> color = dest.resource;
     const uint32_t inWidth = dest.hostWidth, inHeight = dest.hostHeight;
     const float savedScale = g_sceneScale;
@@ -6985,6 +7716,8 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
     in.color = color.Get();
     in.depth = g_upscale.depth.Get();
     in.motion = g_upscale.motion.Get();
+    static LiveSwitch noReactiveInput("REGPU_NO_REACTIVE_INPUT"); // A/B: the mask is drawn but not given to the upscaler
+    in.reactive = noReactiveInput ? nullptr : g_upscale.reactive.Get();
     in.output = dlaa ? g_upscale.dlaaOut.Get() : dest.resource.Get();
     static const float jitterSign = getenv("REGPU_DLSS_JITTER_FLIP") ? -1.0f : 1.0f;
     in.jitterX = g_upscale.jitterPx[0] * jitterSign;
@@ -6992,7 +7725,20 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
     in.motionScaleX = float(inWidth);
     in.motionScaleY = float(inHeight);
     in.frameTimeMs = float(std::chrono::duration<double, std::milli>(now - last).count());
-    in.reset = g_upscale.reset;
+    // A camera cut (see Upscale::cut): most of the sampled draws' transforms turned a long way since last frame.
+    static LiveSwitch noCutReset("REGPU_NO_CUT_RESET");
+    g_upscale.cut = g_upscale.cutSamples >= 8 && g_upscale.cutHits * 2 > g_upscale.cutSamples;
+    g_tstat.cutSamples += g_upscale.cutSamples;
+    g_tstat.cutHits += g_upscale.cutHits;
+    if (g_upscale.cut)
+    {
+        g_tstat.cuts++;
+        static uint32_t logged = 0;
+        if (logged++ < 20)
+            Log("temporal: camera cut at frame %llu (%u of %u sampled draws)%s", (unsigned long long)g_r.frame, g_upscale.cutHits, g_upscale.cutSamples,
+                noCutReset ? ", history kept (REGPU_NO_CUT_RESET)" : ": upscaler history dropped");
+    }
+    in.reset = g_upscale.reset || (g_upscale.cut && !noCutReset);
     last = now;
 
     auto barrier = [](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -7007,10 +7753,17 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     barrier(g_upscale.depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     barrier(g_upscale.motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    barrier(g_upscale.reactive.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     barrier(in.output, read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // NGX records into the real command list (after everything recorded so far).
     const bool ok = dlss ? DlssEvaluate(C().list->Real(), setup, in)
-                         : Fsr3Evaluate(g_r.device, C().list->Real(), setup, in, GetSettings().sharpness);
+                         : GetSettings().upscaler == Settings::Upscaler::Fsr4 ? Fsr4Evaluate(g_r.device, C().list->Real(), setup, in, GetSettings().sharpness)
+                                                                             : Fsr3Evaluate(g_r.device, C().list->Real(), setup, in, GetSettings().sharpness);
+    if (ok)
+        g_tstat.evaluated++;
+    g_upscale.viewValid = ok; // (REGPU_VIEW_MOTION / _DEPTH / _REACTIVE show them at the end of the frame)
+    g_upscale.viewWidth = inWidth;
+    g_upscale.viewHeight = inHeight;
     barrier(in.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read);
     if (dlaa && ok)
     {
@@ -7021,6 +7774,7 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
         barrier(in.output, D3D12_RESOURCE_STATE_COPY_SOURCE, read);
     }
     barrier(g_upscale.motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    barrier(g_upscale.reactive.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     barrier(g_upscale.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // NGX may have changed the list's heaps, root signatures and pipeline: set ours again.
     ID3D12DescriptorHeap* heaps[] = { g_r.srvHeap.Get(), g_r.samplerHeap.Get() };
@@ -7105,6 +7859,9 @@ bool InitUpscale()
         return false;
     pd.CS = { kEnhanceMain, sizeof(kEnhanceMain) };
     if (FAILED(g_r.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_upscale.enhance))))
+        return false;
+    pd.CS = { kViewMain, sizeof(kViewMain) };
+    if (FAILED(g_r.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_upscale.view))))
         return false;
     g_upscale.ready = true;
     Log("upscale: FSR 1 ready (scene at %.0f%% of %ux%u)", GetSettings().SceneScale() * 100.0f, OutputWidth(), OutputHeight());
@@ -7279,6 +8036,84 @@ ID3D12Resource* EnhanceFrontBuffer(ID3D12Resource* image)
     C().list->ResourceBarrier(2, b);
     g_drawState.Invalidate(); // the compute pipeline replaced the draw's
     return g_enhanceOut.Get();
+}
+
+// REGPU_VIEW_MOTION / REGPU_VIEW_DEPTH / REGPU_VIEW_REACTIVE (live): the temporal upscaler's motion, depth or
+// reactive input of this frame in place of the finished frame (the overlay stays), to tune the motion path
+// (from the FM4 and FM2 ports). Motion: grey is still, red and green are motion (about +-8 render pixels over
+// the full range); depth: the stored value; reactive: white where set. REGPU_VIEW_TURNED=1 (live): turned by
+// half a turn, for a title that draws its scene upside down. `shown` gives the size; the result is in
+// COPY_SOURCE. Null when off, or this frame had no temporal scene.
+ComPtr<ID3D12Resource> g_viewOut;
+ID3D12Resource* ViewFrontBuffer(ID3D12Resource* shown)
+{
+    static LiveSwitch viewMotion("REGPU_VIEW_MOTION"), viewDepth("REGPU_VIEW_DEPTH"), viewReactive("REGPU_VIEW_REACTIVE"), turned("REGPU_VIEW_TURNED");
+    if (!shown || !g_upscale.viewValid || !(viewMotion || viewDepth || viewReactive) || !InitUpscale() || !g_upscale.view || !g_upscale.motion ||
+        !g_upscale.depth || !g_upscale.reactive)
+        return nullptr;
+    g_upscale.viewValid = false;
+    FrameResources& f = Frame();
+    if (f.descriptorsUsed + 2 > kDescriptorsPerFrame)
+        return nullptr;
+    const D3D12_RESOURCE_DESC desc = shown->GetDesc();
+    if (!g_viewOut || g_viewOut->GetDesc().Width != desc.Width || g_viewOut->GetDesc().Height != desc.Height)
+    {
+        D3D12_RESOURCE_DESC td = desc;
+        td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        RetireTexture(std::move(g_viewOut));
+        g_viewOut = CreateTexture(td, D3D12_RESOURCE_STATE_COPY_SOURCE, "view");
+        if (!g_viewOut)
+            return nullptr;
+    }
+    const bool motion = viewMotion;
+    const bool reactive = !motion && viewReactive;
+    ID3D12Resource* source = motion ? g_upscale.motion.Get() : reactive ? g_upscale.reactive.Get() : g_upscale.depth.Get();
+    // Motion and the reactive mask rest as render targets, depth as UAV.
+    const D3D12_RESOURCE_STATES sourceRest = motion || reactive ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    auto barrier = [](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = r;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = from;
+        b.Transition.StateAfter = to;
+        C().list->ResourceBarrier(1, &b);
+    };
+    barrier(source, sourceRest, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    barrier(g_viewOut.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const UINT slots = f.descriptorBase + f.descriptorsUsed;
+    f.descriptorsUsed += 2;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = motion ? DXGI_FORMAT_R16G16_FLOAT : reactive ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R32_FLOAT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    g_r.device->CreateShaderResourceView(source, &srv, Cpu(g_r.srvHeap.Get(), slots, g_r.srvStride));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    g_r.device->CreateUnorderedAccessView(g_viewOut.Get(), nullptr, &uav, Cpu(g_r.srvHeap.Get(), slots + 1, g_r.srvStride));
+    uint32_t c[24] = {};
+    c[16] = motion ? 0u : 1u;                              // rcasCon.x
+    const float gain = float(g_upscale.viewWidth) / 16.0f; // one render pixel of motion is 1/width: +-8 px fills the range
+    memcpy(&c[17], &gain, sizeof(gain));                   // rcasCon.y
+    c[18] = g_upscale.viewWidth;                           // rcasCon.zw
+    c[19] = g_upscale.viewHeight;
+    c[20] = uint32_t(desc.Width);
+    c[21] = desc.Height;
+    c[22] = turned ? 1u : 0u; // outSize.z
+    C().list->SetComputeRootSignature(g_upscale.root.Get());
+    C().list->SetComputeRoot32BitConstants(0, 24, c, 0);
+    C().list->SetPipelineState(g_upscale.view.Get());
+    C().list->SetComputeRootDescriptorTable(1, Gpu(g_r.srvHeap.Get(), slots, g_r.srvStride));
+    C().list->SetComputeRootDescriptorTable(2, Gpu(g_r.srvHeap.Get(), slots + 1, g_r.srvStride));
+    C().list->Dispatch((c[20] + 7) / 8, (c[21] + 7) / 8, 1);
+    barrier(g_viewOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    barrier(source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sourceRest);
+    g_drawState.Invalidate();
+    return g_viewOut.Get();
 }
 
 // Upscales the resolved image at `base` (rendered at the scene scale) to the output size in
@@ -7570,8 +8405,32 @@ void Resolve()
         // (Only for a rectangle narrower than the image: full-width rows are a tall pass's tiles, which
         // FH1's scene resolves are too, at the tile's own row.)
         const bool placedInImage = imageBase && rect.top > 0 && uint32_t(rect.bottom) <= declaredHeight && uint32_t(rect.right - rect.left) < pitch;
-        const uint32_t base = placedInImage ? gpureg::Get(RB_COPY_DEST_BASE) & 0x1FFFFFFF
-                                            : ((gpureg::Get(RB_COPY_DEST_BASE) & 0x1FFFFFFF) - uint32_t(rect.top) * pitch * (noTileBpp ? 4 : guestBpp)) & 0x1FFFFFFF;
+        const uint32_t destBase = gpureg::Get(RB_COPY_DEST_BASE) & 0x1FFFFFFF;
+        // Column tiles. For a tile drawn with a window offset, the destination base is the image address
+        // of the tile's origin (measured on one title, below; not on a console): a tile of a surface
+        // drawn as tiles side by side starts rect.left texels into the image's rows as well as rect.top
+        // rows down, and only the rows were removed. DOA4 draws
+        // its 1280x720 2x MSAA scene as two 640-wide tiles, the right one with a window x offset of -640;
+        // its colour copy goes to 0920E000 and the left one's to 091FA000 (depth 0B633000, 0B61F000):
+        // 0x14000 apart, the tiled offset of texel (640, 0) at 4 bytes a texel. Keyed by that address, the
+        // right half went to an image of its own that nothing fetches (the scene showed its left half
+        // only), and its write-back, sized as a whole image from the middle of one, ran past the image
+        // into the memory after it. Only for a copy whose rectangle starts where the window offset puts
+        // the tile's origin (rect.left == -x offset, on a 32-texel boundary inside the pitch): partial-
+        // width copies placed by their rectangle alone (FH1's shadow atlas quadrants) keep their base.
+        // The offset is the tiled layout's own (TextureTiledOffset, as the write-back uses). (0x14000 is
+        // also 16 whole rows of a 1280-wide image: the band search below looks for bands at the row's
+        // address, rowBase, so it does not take the right tile for a band 16 rows down.)
+        // REGPU_NO_COLUMN_TILES=1: rows only, as before (A/B).
+        static LiveSwitch noColumnTiles("REGPU_NO_COLUMN_TILES");
+        const uint32_t tileBpp = noTileBpp ? 4 : guestBpp;
+        // (Read as WindowScissor reads it: PA_SC_WINDOW_OFFSET x, 15 bits signed.)
+        const int32_t windowX = int32_t(gpureg::Get(PA_SC_WINDOW_OFFSET) << 17) >> 17;
+        const bool columnTile = !noColumnTiles && !placedInImage && windowX < 0 && rect.left == LONG(-windowX) && (rect.left & 31) == 0 &&
+            uint32_t(rect.left) < pitch;
+        const uint32_t columnBytes = columnTile ? TextureTiledOffset(uint32_t(rect.left), 0, (pitch + 31) & ~31u, uint32_t(std::countr_zero(tileBpp))) : 0;
+        const uint32_t rowBase = (destBase - columnBytes) & 0x1FFFFFFF;
+        uint32_t base = placedInImage ? destBase : (rowBase - uint32_t(rect.top) * pitch * tileBpp) & 0x1FFFFFFF;
         const uint32_t width = std::clamp<uint32_t>(pitch, 1, std::max<uint32_t>(kWidth, BigPassSize()));
         // Taller than the screen is possible: a 1024x1024 target drawn as tall passes is resolved
         // 720 rows at a time and sampled as 1024 rows. The texture keeps all its rows (clamped to
@@ -7600,6 +8459,60 @@ void Resolve()
         // Bit 24 (copy swap): the destination stores red and blue exchanged; the
         // fetch swizzle swaps them back when the title samples it.
         const bool swapRB = !depth && ((info >> 24) & 1);
+        // A copy to a row of an image resolved this frame or the last (its pitch, its format, the
+        // rectangle at the origin) is a band of that image: a target taller than the EDRAM holds is drawn
+        // and copied a band at a time, each to its own rows (FH1's paint job: each side's 598 rows in
+        // three bands of 224, then the sides into its 1024x1024 layout). Keyed by its own address each
+        // band was an image of its own, and a fetch of the whole image (at its base) saw only what was
+        // copied there: the layout came out empty, and the car had no paint job. The band is blitted into
+        // the image at its row (BlitResolve's destRow). REGPU_NO_RESOLVE_BANDS=1: as before (A/B).
+        static LiveSwitch noBands("REGPU_NO_RESOLVE_BANDS");
+        LONG destRow = 0;
+        // (A zero pitch has no rows to find a band in: the copy stays an image of its own, as before.)
+        if (!noBands && !placedInImage && rect.top == 0 && rect.bottom > 0 && pitch != 0)
+        {
+            const uint32_t rowBytes = pitch * guestBpp;
+            // Every image the destination is a row of. Two can hold it (images that overlap in memory,
+            // one inside the other's rows); the map's order between them is arbitrary, so the band goes to
+            // the one only when it is the image the previous resolve wrote (the band before this one, or
+            // the image itself): bands of one target are copied one after another. Otherwise it is
+            // ambiguous and the copy stays an image of its own, as before.
+            struct Band
+            {
+                uint32_t base = 0, row = 0;
+                const ResolvedTexture* image = nullptr;
+            } any, last;
+            uint32_t candidates = 0;
+            for (const auto& [imageBase, image] : g_r.resolved)
+            {
+                if (!image.resource || imageBase >= rowBase || image.width != width || image.format != format || image.frame == ~0ull ||
+                    image.frame + 2 < g_r.frame || (rowBase - imageBase) % rowBytes != 0)
+                    continue;
+                // (A band may overhang the image by a few rows, into the tile padding after it: FH1's
+                // 598-row sides copy 3 x 224 rows. The blit clips it.)
+                const uint32_t row = (rowBase - imageBase) / rowBytes;
+                if (row >= image.height)
+                    continue;
+                candidates++;
+                any = { imageBase, row, &image };
+                if (image.serial == g_resolveSerial)
+                    last = any;
+            }
+            if (candidates > 1 && RendererTracing())
+                Log("resolve: %08X is a row of %u recent images: %s", destBase, candidates,
+                    last.image ? "the band goes to the one resolved last" : "ambiguous, kept as an image of its own");
+            if (const Band band = candidates == 1 ? any : last; band.image)
+            {
+                if (RendererTracing())
+                    Log("resolve: %08X is rows %u-%u of the %ux%u image at %08X", destBase, band.row, band.row + uint32_t(rect.bottom), band.image->width,
+                        band.image->height, band.base);
+                base = band.base;
+                height = band.image->height;
+                destRow = LONG(band.row);
+            }
+        }
+        // The band's rows in the image (what the write-backs copy).
+        const D3D12_RECT imageRect{ rect.left, rect.top + destRow, rect.right, rect.bottom + destRow };
         g_r.resolved[base].guestBpp = guestBpp;
         // 16-bit fixed destinations (k_16, k_16_16, k_16_16_16_16: formats 24-26) hold integers: the copy converts
         // each value (after the exponent bias) to a 16-bit integer and saturates, signed or unsigned by the copy's
@@ -7641,22 +8554,37 @@ void Resolve()
         static LiveSwitch keepNoCopy("REGPU_NO_KEEP_SCENE");
         const bool keptCopy = !depth && !keepNoCopy && g_kept.expected && ((control >> 8) & 3) == 3 && WidePass() && (gpureg::Get(RB_DEPTH_INFO) & 0xFFF) == g_kept.sceneDepth && g_r.resolved.count(base);
         if (!keptCopy)
-            BlitResolve(depth, base, width, height, format, rect, depth ? 1.0f : std::ldexp(1.0f, bias), false, destRange, blitFlags);
+            BlitResolve(depth, base, width, height, format, rect, depth ? 1.0f : std::ldexp(1.0f, bias), false, destRange, blitFlags, destRow);
+        // This frame's first full-screen colour resolve (see Upscale::sceneOk).
+        if (!depth && g_upscale.fullResolveBase == ~0u && width >= kWidth && rect.left == 0 && rect.right >= LONG(kWidth) && rect.bottom >= LONG(kHeight))
+            g_upscale.fullResolveBase = base;
         // Temporal upscaling: each tile of the main view keeps its depth before it is cleared.
+        if (g_temporal && g_scenePhase && !depth)
+        {
+            g_tstat.resolves++;
+            if (width >= kWidth && rect.left == 0 && rect.right >= LONG(kWidth))
+                g_tstat.resolveFullWidth++;
+        }
         if (g_temporal && g_scenePhase && !depth && width >= kWidth && rect.left == 0 && rect.right >= LONG(kWidth))
             CopySceneDepth(rect);
         // The main view's full image (its last tile reaches the bottom): the scene is done.
         if (g_scenePhase && !depth && width >= kWidth && rect.left == 0 && rect.right >= LONG(kWidth) && rect.bottom >= LONG(kHeight))
+        {
+            if (g_temporal)
+                g_tstat.sceneDone++;
             UpscaleScene(base);
+        }
         g_r.resolved[base].swapped = swapRB;
         g_r.resolved[base].guestFormat = depth ? 0u : destFormat;
+        g_r.resolved[base].plain8888 = !depth && destFormat == 6 && ((gpureg::Get(RB_COLOR_INFO) >> 16) & 0xF) == 0;
         // Images the game reads on the CPU are also written to memory (regpu.h Host::resolveWriteback;
         // without it, REGPU_RESOLVE_WRITEBACK's "WxH,WxH" sizes of 8888 colour, at once).
         regpu::Writeback request;
         if (const auto ask = regpu::GetHost().resolveWriteback)
         {
             const uint32_t msaa = (gpureg::Get(RB_SURFACE_INFO) >> 16) & 3;
-            request = ask({ base, width, height, destFormat, depth, msaa == 2 ? 4u : msaa == 1 ? 2u : 1u, int32_t(rect.top), int32_t(rect.bottom) });
+            // (A band is keyed by its own address, so each is asked about; the copy covers its rows of the image.)
+            request = ask({ destRow ? destBase : base, width, height, destFormat, depth, msaa == 2 ? 4u : msaa == 1 ? 2u : 1u, int32_t(imageRect.top), int32_t(imageRect.bottom) });
         }
         else
         {
@@ -7688,7 +8616,7 @@ void Resolve()
         if (request.mode == regpu::Writeback::Mode::Now && !depth && anyFormat)
             WriteResolveToGuest(base, width, height, info);
         else if (request.mode == regpu::Writeback::Mode::Deferred && (depth || anyFormat))
-            QueueDeferredWriteback(base, width, height, info, depth, rect, request);
+            QueueDeferredWriteback(base, width, height, info, depth, imageRect, request);
     }
     // Clears after a tile's resolve prepare the EDRAM for the next tile, which
     // we draw lower on the same host surface: a full-width clear covers every
@@ -8022,12 +8950,12 @@ void PredictBeginImpl()
 {
     g_predVs = C().vsHash;
     g_predPs = C().psHash;
-    g_predVsCode = C().vsCode.data();
-    g_predPsCode = C().psCode.data();
+    g_predVsCode = C().vsCode->data();
+    g_predPsCode = C().psCode->data();
     g_predVsOwn.reset(); // the command list's own copy stays valid
     g_predPsOwn.reset();
-    g_predVsDwords = uint32_t(C().vsCode.size());
-    g_predPsDwords = uint32_t(C().psCode.size());
+    g_predVsDwords = uint32_t(C().vsCode->size());
+    g_predPsDwords = uint32_t(C().psCode->size());
 }
 
 std::vector<PipelineKey> g_seedLater; // seed pipelines waiting for a shader the game makes at run time
@@ -8303,6 +9231,36 @@ ID3D12Resource* PrepareOverlay()
     }, false);
 }
 
+// The host presents (PresenterHostPresents, Host::presentImage): hands it the picture after the list that
+// made it was submitted, in place of PresenterRecordCopy and PresenterPresent. The states are the ones that
+// list leaves the resources in; the overlay (PrepareOverlayOn's result) is a copy source.
+void HostPresent(regpu::PresentImage::Kind kind, ID3D12Resource* image, D3D12_RESOURCE_STATES imageState, ID3D12Resource* overlay)
+{
+    regpu::PresentImage picture{};
+    picture.kind = kind;
+    picture.frame = g_r.frame;
+    picture.image = image;
+    if (image)
+    {
+        const D3D12_RESOURCE_DESC desc = image->GetDesc();
+        picture.width = uint32_t(desc.Width);
+        picture.height = desc.Height;
+        picture.imageState = uint32_t(imageState);
+    }
+    picture.overlay = overlay;
+    if (overlay)
+    {
+        picture.overlayWidth = kOverlayW;
+        picture.overlayHeight = kOverlayH;
+        picture.overlayX = picture.overlayY = 24; // where PresenterRecordCopy puts it
+        picture.overlayState = uint32_t(D3D12_RESOURCE_STATE_COPY_SOURCE);
+    }
+    // Read once, here: a host that clears the pointer (at its shutdown) is not called any more; the
+    // picture is then simply not shown.
+    if (const auto present = regpu::GetHost().presentImage)
+        present(picture);
+}
+
 // Presents the last frame again with the overlay on top, on a separate command list
 // (the frame's own list is mid-recording while the command processor waits).
 void HoldPresent()
@@ -8338,7 +9296,7 @@ void HoldPresent()
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     g_hold.list->ResourceBarrier(1, &b);
-    const bool ok = PresenterRecordCopy(g_hold.list.Get(), g_hold.image.Get(), overlay, kOverlayW, kOverlayH);
+    const bool ok = PresenterHostPresents() || PresenterRecordCopy(g_hold.list.Get(), g_hold.image.Get(), overlay, kOverlayW, kOverlayH);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     g_hold.list->ResourceBarrier(1, &b);
     g_hold.list->Close();
@@ -8347,7 +9305,11 @@ void HoldPresent()
     ID3D12CommandList* lists[] = { g_hold.list.Get() };
     g_r.recorder.Real(); // (after what the replay stream still queues)
     SubmitLists(1, lists);
-    PresenterPresent();
+    if (PresenterHostPresents())
+        HostPresent(regpu::PresentImage::Kind::Hold, g_hold.image.Get(),
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, overlay);
+    else
+        PresenterPresent();
     // Wait for it: the allocator and upload buffer are reused at the next hold.
     const UINT64 value = g_r.nextFence++;
     g_r.queue->Signal(g_r.fence.Get(), value);
@@ -8427,7 +9389,7 @@ void BootPresent(const std::vector<uint8_t>& rgba)
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     g_hold.list->ResourceBarrier(1, &b);
-    const bool ok = PresenterRecordCopy(g_hold.list.Get(), texture.Get());
+    const bool ok = PresenterHostPresents() || PresenterRecordCopy(g_hold.list.Get(), texture.Get());
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     g_hold.list->ResourceBarrier(1, &b);
     g_hold.list->Close();
@@ -8436,7 +9398,10 @@ void BootPresent(const std::vector<uint8_t>& rgba)
     ID3D12CommandList* lists[] = { g_hold.list.Get() };
     g_r.recorder.Real(); // (after what the replay stream still queues)
     SubmitLists(1, lists);
-    PresenterPresent();
+    if (PresenterHostPresents())
+        HostPresent(regpu::PresentImage::Kind::Boot, texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, nullptr);
+    else
+        PresenterPresent();
     const UINT64 value = g_r.nextFence++;
     g_r.queue->Signal(g_r.fence.Get(), value);
     if (g_r.fence->GetCompletedValue() < value)
@@ -8496,7 +9461,7 @@ void RendererLogCrashContext()
     }
     Log("crash: this thread was inside the driver compiling pipeline vs %016llx ps %016llx; it will be skipped on the next start",
         (unsigned long long)g_compiling.vs, (unsigned long long)g_compiling.ps);
-    if (FILE* f = fopen(kBadPipelinesFile, "a"))
+    if (FILE* f = _wfopen(BadPipelinesPath().c_str(), L"a"))
     {
         fprintf(f, "%016llx %016llx\n", (unsigned long long)g_compiling.vs, (unsigned long long)g_compiling.ps);
         fclose(f);
@@ -8517,24 +9482,38 @@ void RendererSaveCaches()
     g_pipelineLibrary.MaybeSave(true);
 }
 
+// =1: one code buffer per stage, copied at every shader change, as before ShaderCodeCache (A/B).
+LiveSwitch g_sw_REGPU_SHADER_CODE_ONE_SLOT("REGPU_SHADER_CODE_ONE_SLOT");
+
 void RendererSetShader(uint32_t type, const uint32_t* microcodeBE, uint32_t usedDwords, uint64_t hash)
 {
-    std::vector<uint32_t>& code = type == 0 ? C().vsCode : C().psCode;
-    uint64_t& current = type == 0 ? C().vsHash : C().psHash;
+    DrawContext& c = C();
+    const std::vector<uint32_t>*& code = type == 0 ? c.vsCode : c.psCode;
+    uint64_t& current = type == 0 ? c.vsHash : c.psHash;
     // Titles reload the bound shader before most draws: the same hash is the same used microcode, so
     // the copy is already there (FH1: ~2% of the draw thread on an FX-8350). REGPU_NO_SAME_SHADER_SKIP=1: copy anyway.
     static LiveSwitch noSkip("REGPU_NO_SAME_SHADER_SKIP");
-    if (current == hash && code.size() == usedDwords && !noSkip)
+    if (current == hash && code->size() == usedDwords && !noSkip)
         return;
-    code.assign(microcodeBE, microcodeBE + usedDwords);
+    // A shader loaded lately is still in its slot (same hash and size, same words: as above). Slots live
+    // until a shader with the same index replaces them (measured on FM2: fewer copies on shader switches).
+    if (!c.codeCache)
+        c.codeCache = std::make_unique<ShaderCodeCache>();
+    const bool oneSlot = g_sw_REGPU_SHADER_CODE_ONE_SLOT;
+    ShaderCodeCache::Slot& slot = c.codeCache->slots[type != 0][oneSlot ? 0 : (hash ^ hash >> 32) & 127];
+    if (slot.hash != hash || slot.code.size() != usedDwords || oneSlot || noSkip)
+    {
+        slot.code.assign(microcodeBE, microcodeBE + usedDwords);
+        slot.hash = hash;
+    }
+    code = &slot.code;
     current = hash;
 }
 
 void RendererOnShaderLoad(uint32_t type, const uint32_t* microcodeBE, uint32_t dwords)
 {
-    std::vector<uint32_t>& code = type == 0 ? C().vsCode : C().psCode;
-    code.assign(microcodeBE, microcodeBE + ucode::UsedDwords(microcodeBE, dwords));
-    (type == 0 ? C().vsHash : C().psHash) = Fnv(code.data(), code.size() * 4) ^ type;
+    const uint32_t used = ucode::UsedDwords(microcodeBE, dwords);
+    RendererSetShader(type, microcodeBE, used, Fnv(microcodeBE, size_t(used) * 4) ^ type);
 }
 
 namespace
@@ -8652,127 +9631,11 @@ std::mutex g_pendingMutex;
 std::vector<ID3D12CommandList*> g_pendingLists;
 
 // Submits the queued lists, then these.
-// Vertex buffers that stopped changing are read from a copy in video memory, at the same offsets as guest memory
-// (gphys), not across PCIe from guest memory. On PGR4's race grid that was ~200 MB a frame, 22 GB/s, and the
-// largest cost of the frame in VR, where both eyes read every vertex: 76 FPS at 5120 an eye, 99 with the copy.
-// Flat it gains less (132 FPS on the grid, 200 driving, against 128 and 185): opt-in there, REGPU_VIDEO_VERTICES=1.
-//
-// What the copy holds is known exactly: g_videoMirror has the same bytes on the CPU. A buffer in use is compared with
-// it and only what differs is copied, ahead of the lists that use it. Copying over bytes another buffer also covers
-// sends that one back to be compared at its next use. A hash per buffer can't do this: PGR4 streams car models
-// into a pool, so a model loaded back in hashes as it did before while the copy holds the car loaded since (exploded
-// geometry). A buffer seen changing (DynamicBuffer, checked every 16th frame) goes to the ring until it settles.
-// Index buffers the shader reads itself are compared at each use.
-struct VideoKey
-{
-    uint32_t offset = 0, bytes = 0;
-    std::atomic<uint8_t> valid{ 0 };
-};
-struct VideoRequest
-{
-    uint32_t offset, bytes;
-};
-std::mutex g_videoMutex;
-std::unordered_map<uint64_t, VideoKey> g_videoKeys;
-std::vector<std::vector<VideoKey*>> g_videoPages;
-std::vector<VideoRequest> g_videoPending;
-uint8_t* g_videoMirror = nullptr;
-std::atomic<uint64_t> g_videoCopiedBytes{ 0 };
-void VideoNeeds(uint32_t offset, uint32_t bytes, bool always)
-{
-    if (!bytes || !g_videoShadow || uint64_t(offset) + bytes > g_videoShadow->GetDesc().Width)
-        return;
-    if (always)
-    {
-        std::lock_guard lock(g_videoMutex);
-        g_videoPending.push_back({ offset, bytes });
-        return;
-    }
-    const uint64_t key = uint64_t(offset) << 32 | bytes;
-    // Each recording thread keeps the entries it has seen (a lock per vertex fetch per draw otherwise).
-    thread_local std::unordered_map<uint64_t, VideoKey*> known;
-    VideoKey*& entry = known[key];
-    if (entry && entry->valid.load(std::memory_order_relaxed))
-        return;
-    std::lock_guard lock(g_videoMutex);
-    if (!entry)
-    {
-        auto [it, added] = g_videoKeys.try_emplace(key);
-        entry = &it->second;
-        if (added)
-        {
-            entry->offset = offset;
-            entry->bytes = bytes;
-            for (uint32_t page = offset >> kVideoPageBits; page <= (offset + bytes - 1) >> kVideoPageBits; page++)
-                g_videoPages[page].push_back(entry);
-        }
-    }
-    if (!entry->valid.exchange(1))
-        g_videoPending.push_back({ offset, bytes });
-}
-void VideoChanged(uint32_t offset, uint32_t bytes)
-{
-    std::lock_guard lock(g_videoMutex);
-    if (auto it = g_videoKeys.find(uint64_t(offset) << 32 | bytes); it != g_videoKeys.end())
-        it->second.valid = 0;
-}
-ID3D12GraphicsCommandList* AcquireList();
-void FlushVideoCopies()
-{
-    std::vector<VideoRequest> copies;
-    {
-        std::lock_guard lock(g_videoMutex);
-        if (g_videoPending.empty())
-            return;
-        std::vector<VideoRequest> requests;
-        requests.swap(g_videoPending);
-        for (const VideoRequest& r : requests)
-        {
-            const uint8_t* guest = GuestPtr<uint8_t>(GpuPhysToGuest(r.offset));
-            // (A range running past what's committed can't be compared: copied as the GPU would read it.)
-            if (!GuestReadable(guest, r.bytes))
-            {
-                copies.push_back(r);
-                continue;
-            }
-            const uint32_t end = r.offset + r.bytes;
-            for (uint32_t at = r.offset; at < end;)
-            {
-                const uint32_t next = std::min(end, (at + kVideoBlock) & ~(kVideoBlock - 1));
-                if (memcmp(guest + (at - r.offset), g_videoMirror + at, next - at) != 0)
-                {
-                    memcpy(g_videoMirror + at, guest + (at - r.offset), next - at);
-                    if (!copies.empty() && copies.back().offset + copies.back().bytes == at)
-                        copies.back().bytes += next - at;
-                    else
-                        copies.push_back({ at, next - at });
-                    for (VideoKey* k : g_videoPages[at >> kVideoPageBits])
-                        if (k->offset < next && at < k->offset + k->bytes && !(k->offset == r.offset && k->bytes == r.bytes))
-                            k->valid = 0;
-                }
-                at = next;
-            }
-        }
-    }
-    if (copies.empty())
-        return;
-    ID3D12GraphicsCommandList* list = AcquireList();
-    for (const VideoRequest& c : copies)
-    {
-        list->CopyBufferRegion(g_videoShadow.Get(), c.offset, g_r.physical.Get(), c.offset, c.bytes);
-        g_videoCopiedBytes += c.bytes;
-    }
-    list->Close();
-    ID3D12CommandList* lists[] = { list };
-    g_r.queue->ExecuteCommandLists(1, lists);
-}
-
 void SubmitLists(UINT n, ID3D12CommandList* const* lists)
 {
+    FlushAsyncFrameEnd();
     std::lock_guard lock(g_pendingMutex);
     g_pendingLists.insert(g_pendingLists.end(), lists, lists + n);
-    if (!g_pendingLists.empty() && g_videoShadow)
-        FlushVideoCopies();
     if (!g_pendingLists.empty())
     {
         LARGE_INTEGER submitted;
@@ -8789,6 +9652,7 @@ void QueueLists(UINT n, ID3D12CommandList* const* lists)
     static const bool now = getenv("REGPU_NO_DEFER_LISTS") != nullptr;
     if (now)
         return SubmitLists(n, lists);
+    FlushAsyncFrameEnd();
     std::lock_guard lock(g_pendingMutex);
     g_pendingLists.insert(g_pendingLists.end(), lists, lists + n);
 }
@@ -8844,20 +9708,32 @@ void QueueClosedAndSubmit(ID3D12GraphicsCommandList* closed, void* ctx)
     QueueClosed(closed, ctx);
     SubmitLists(0, nullptr);
 }
-void SplitMainListAsync(bool submit)
+// With signal, the host fence is signalled to that value after the submission, on the replay thread too
+// (every other signal drains the replay first, so the values stay in order).
+void QueueClosedSubmitAndSignal(ID3D12GraphicsCommandList* closed, void* ctx)
+{
+    QueueClosedAndSubmit(closed, ctx);
+    g_r.queue->Signal(g_r.fence.Get(), uint64_t(uintptr_t(ctx)));
+}
+void SplitMainListAsync(bool submit, uint64_t signal = 0)
 {
     static LiveSwitch sync("REGPU_SYNC_SPLITS"); // (A/B: wait for the replay as before)
     if (sync)
     {
         SplitMainList();
-        if (submit)
+        if (submit || signal)
             SubmitLists(0, nullptr);
+        if (signal)
+            g_r.queue->Signal(g_r.fence.Get(), signal);
         return;
     }
     const bool queryOpen = g_occlusionOpen;
     if (queryOpen)
         EndOcclusionPart();
-    g_r.recorder.HandOff(AcquireList(), submit ? QueueClosedAndSubmit : QueueClosed, nullptr);
+    if (signal)
+        g_r.recorder.HandOff(AcquireList(), QueueClosedSubmitAndSignal, reinterpret_cast<void*>(uintptr_t(signal)));
+    else
+        g_r.recorder.HandOff(AcquireList(), submit ? QueueClosedAndSubmit : QueueClosed, nullptr);
     ListPrologue(g_r.recorder);
     g_drawState.Invalidate();
     SelectSurfaces(true);
@@ -9189,10 +10065,20 @@ uint64_t FenceSubmitImpl()
     lastFrame = g_r.frame;
     lastDraws = draws;
     BeginFrameIfNeeded();
-    SplitMainList();
-    SubmitLists(0, nullptr); // (the signal must follow this fence's draws)
+    // The split, submission and signal are handed to the replay thread rather than waited for here (the
+    // wait for the replay was ~2.6% of the command processor in PGR4 on the FX-8350, with the list's Close
+    // another ~1.7%). The fence writer waits on the value either way. REGPU_SYNC_FENCE_SPLITS=1 (live):
+    // waits as before.
+    static LiveSwitch syncSplit("REGPU_SYNC_FENCE_SPLITS");
     lastValue = g_r.nextFence++;
-    g_r.queue->Signal(g_r.fence.Get(), lastValue);
+    if (syncSplit)
+    {
+        SplitMainList();
+        SubmitLists(0, nullptr); // (the signal must follow this fence's draws)
+        g_r.queue->Signal(g_r.fence.Get(), lastValue);
+    }
+    else
+        SplitMainListAsync(true, lastValue);
     if (FenceWritebacks())
     {
         // The write-backs recorded before this fence: the fence writer lands them before the fence.
@@ -9274,7 +10160,10 @@ void TranslatePiece(DrawContext& ctx, uint32_t i)
     ID3D12GraphicsCommandList* real = AcquireList();
     RecordedList recorder;
     recorder.Init(real, true);
+    // The shader code cache survives the reset: shaders recur across pieces, and slots go by hash and size.
+    std::unique_ptr<ShaderCodeCache> codeCache = std::move(ctx.codeCache);
     ctx = DrawContext{};
+    ctx.codeCache = std::move(codeCache);
     ctx.list = &recorder;
     ctx.worker = true;
     DrawContext* saved = t_context;
@@ -9300,7 +10189,17 @@ namespace
 void WorkerMain()
 {
     SetThreadDescription(GetCurrentThread(), L"gpu draw piece worker");
-    RenderThreadPriority("draw worker");
+    if (vr::Enabled())
+        RenderThreadPriority("draw worker"); // (VR places them itself)
+    else
+    {
+        // Above normal: the command processor waits at each segment's end for the slowest piece, and a worker
+        // sharing its cores with the game's own threads finished late (PGR4 on an FX-8350, where the workers and
+        // the game's threads are pinned to the same four cores: +1 fps driving, +0.6 parked).
+        // REGPU_WORKER_PRIORITY=n (at launch, -2..2): this priority instead (0: normal, as before).
+        const char* priority = getenv("REGPU_WORKER_PRIORITY");
+        SetThreadPriority(GetCurrentThread(), priority ? std::clamp(atoi(priority), -2, 2) : THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     if (!g_profiledWorker)
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_profiledWorker, 0, FALSE, DUPLICATE_SAME_ACCESS);
     DrawContext ctx;
@@ -9822,10 +10721,19 @@ void RendererRunPieces(uint32_t n, const std::function<void(uint32_t)>& translat
         }
     } done{ segmentStart };
     BeginFrameIfNeeded();
-    // Waiting for the replay here, not handed off: the pieces call the driver directly, and the main stream's
-    // render target views they bind (created in order in it) must exist by then (the D3D12 debug layer:
-    // "descriptor handle has not been initialized"; AMD GPUs hung in races, 0.1.2-0.1.4).
-    SplitMainList();
+    // The pieces call the driver directly, and the main stream's render target views they bind (created
+    // in order in it) must exist by then (the D3D12 debug layer: "descriptor handle has not been
+    // initialized"; AMD GPUs hung in races, 0.1.2-0.1.4). The split is handed off and only the views are
+    // waited for, not the whole replay (that wait was ~3% of the command processor on the FX-8350).
+    // REGPU_DRAIN_BEFORE_PIECES=1 (at launch): waits for the replay as before (A/B).
+    static const bool drainBeforePieces = getenv("REGPU_DRAIN_BEFORE_PIECES") != nullptr;
+    if (drainBeforePieces)
+        SplitMainList();
+    else
+    {
+        SplitMainListAsync(false);
+        g_r.recorder.WaitForViews();
+    }
     // Texture uploads of the pieces, executed before them.
     ID3D12GraphicsCommandList* prepReal = AcquireList();
     RecordedList prep;
@@ -10638,7 +11546,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (!vizQueryDraws && (gpureg::Get(0x2293 /* PA_SC_VIZ_QUERY */) >> 7 & 1))
     {
         TraceSkip("viz query survey", initiator);
-        g_r.skippedThisFrame++;
+        Bump(g_r.skippedThisFrame);
         return;
     }
     if (!g_r.ok)
@@ -10663,15 +11571,15 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             if (h == C().vsHash || h == C().psHash)
             {
                 TraceSkip("REGPU_SKIP_SHADERS", initiator);
-                g_r.skippedThisFrame++;
+                Bump(g_r.skippedThisFrame);
                 return;
             }
             p = *end ? end + 1 : end;
         }
-    if ((edramMode != 4 && edramMode != 5) || C().vsCode.empty() || C().psCode.empty())
+    if ((edramMode != 4 && edramMode != 5) || C().vsCode->empty() || C().psCode->empty())
     {
         TraceSkip("edram mode", initiator);
-        g_r.skippedThisFrame++;
+        Bump(g_r.skippedThisFrame);
         return;
     }
     {
@@ -10680,7 +11588,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         // right away; now that set covers the game, and the 512 MB scan (~18 ms on this
         // thread) only showed as a frame spike, so once the game runs the low-priority
         // background scan is enough.
-        const bool unseen = g_r.shaders.find(C().vsHash) == g_r.shaders.end() || g_r.shaders.find(C().psHash) == g_r.shaders.end();
+        const bool unseen = !ShaderInMap(C().vsHash) || !ShaderInMap(C().psHash);
         static auto lastScan = std::chrono::steady_clock::time_point{};
         LiveSwitch &noScan = g_sw_REGPU_NO_SHADER_SCAN;
         if (unseen && !noScan)
@@ -10708,13 +11616,13 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         PsAlias() : real(C().psHash), realVs(C().vsHash) { C().psHash = PsEditAlias(real); C().vsHash = PsEditAlias(realVs); }
         ~PsAlias() { C().psHash = real; C().vsHash = realVs; }
     } psAlias;
-    const CompiledShader& vs = GetShader(C().vsHash, C().vsCode, false);
+    const CompiledShader& vs = GetShader(C().vsHash, *C().vsCode, false);
     if (g_drawStats.load(std::memory_order_relaxed) == 2) // the debug server's drawstats: every draw of a frame
     {
         std::lock_guard lock(g_drawStatsMutex);
         g_drawStatsCounts[{ psAlias.realVs, psAlias.real }]++;
     }
-    const CompiledShader& ps = GetShader(C().psHash, C().psCode, true);
+    const CompiledShader& ps = GetShader(C().psHash, *C().psCode, true);
     Section(1);
     LiveSwitch &asyncShaders = g_sw_REGPU_ASYNC_SHADERS;
     const bool shadersPending = vs.state.load(std::memory_order_acquire) == CompiledShader::Pending || ps.state.load(std::memory_order_acquire) == CompiledShader::Pending;
@@ -10733,7 +11641,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (!vs.IsReady() || !ps.IsReady())
     {
         TraceSkip(vs.state == CompiledShader::Failed || ps.state == CompiledShader::Failed ? "shader" : "compiling", initiator);
-        g_r.skippedThisFrame++;
+        Bump(g_r.skippedThisFrame);
         return;
     }
     // A fetch from vertex fetch constant 96 or above (index field past the 96 slots) has no
@@ -10743,7 +11651,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         if (k >= 96)
         {
             TraceSkip("invalid vertex fetch constant", initiator);
-            g_r.skippedThisFrame++;
+            Bump(g_r.skippedThisFrame);
             return;
         }
     // Triangle lists and restart-free strips read their indices on the GPU;
@@ -10792,7 +11700,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (directIndex ? directVertices == 0 : (!indexEntry || list.empty()))
     {
         TraceSkip("primitive", initiator);
-        g_r.skippedThisFrame++;
+        Bump(g_r.skippedThisFrame);
         return;
     }
     Section(2);
@@ -10834,7 +11742,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         }
         if (skipThis || sweepSkip || (skipTo && g_r.frame + 1 == dumpFrame && g_r.drawsThisFrame >= skipFrom && g_r.drawsThisFrame < skipTo))
         {
-            g_r.drawsThisFrame++;
+            Bump(g_r.drawsThisFrame);
             return;
         }
     }
@@ -10860,15 +11768,47 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     const CompiledShader* mvs = wantMotion ? MotionShader(vs) : nullptr;
     const CompiledShader* mps = wantMotion ? MotionShader(ps) : nullptr;
     bool motion = mvs && mps && mvs->IsReady() && mps->IsReady();
+    if (g_temporal && g_scenePhase)
+    {
+        g_tstat.draws++;
+        if (edramMode == 4)
+            g_tstat.edram4++;
+        if (WidePass())
+            g_tstat.widePass++;
+        if (wantMotion)
+            g_tstat.wantMotion++;
+        if (wantMotion && !(mvs && mps))
+            g_tstat.shaderMissing++;
+        else if (wantMotion && !motion)
+            g_tstat.shaderNotReady++;
+    }
     D3D12_GPU_VIRTUAL_ADDRESS motionPrevious = 0; // last frame's vertex constants of this draw (b2)
     ID3D12PipelineState* pso = motion ? GetPipeline(*mvs, *mps, false, cullable, true, stripCut && directIndex) : nullptr;
+    if (wantMotion && motion && !pso)
+        g_tstat.noPipeline++;
     if (!pso)
     {
         motion = false;
-        if (const CompiledShader* early = EarlyDepthFor(ps))
-            pso = GetPipeline(vs, *early, edramMode == 5, cullable, false, stripCut && directIndex, false, true);
-        if (!pso)
-            pso = GetPipeline(vs, ps, edramMode == 5, cullable, false, stripCut && directIndex);
+        // No alpha test for this draw (pinfo.x 7, as set below) and no alpha-to-mask: the pixel shader's variant
+        // without the alpha-test switch, once it is compiled. Depth-only passes keep the base shader whenever the
+        // alpha test bit is on (their own rule for it is below). REGPU_NO_SPLIT_ALPHA_TEST=1 (live): off.
+        const CompiledShader* psUsed = &ps;
+        if (static LiveSwitch noSplit("REGPU_NO_SPLIT_ALPHA_TEST"); !noSplit && ps.IsReady() && !IsPsEditAlias(C().psHash))
+        {
+            const uint32_t cc = gpureg::Get(RB_COLORCONTROL);
+            if (!(((cc >> 3) & 1) && (cc & 7) != 7) && !((cc >> 4) & 1))
+            {
+                const CompiledShader* k = ps.noKill;
+                if (!k)
+                {
+                    std::lock_guard shaderLock(g_shaderMutex);
+                    k = NoKillVariantOf(ps);
+                }
+                if (k->IsReady())
+                    psUsed = k;
+            }
+        }
+        pso = GetPipeline(vs, *psUsed, edramMode == 5, cullable, false, stripCut && directIndex, false, psUsed != &ps);
     }
     if (!pso)
     {
@@ -10908,7 +11848,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (listOffset == ~0ull)
     {
         TraceSkip("ring full", initiator);
-        g_r.skippedThisFrame++;
+        Bump(g_r.skippedThisFrame);
         return;
     }
 
@@ -10948,7 +11888,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (vsOffset == ~0ull || psOffset == ~0ull)
     {
         TraceSkip("ring full", initiator);
-        g_r.skippedThisFrame++;
+        Bump(g_r.skippedThisFrame);
         return;
     }
     // The float constants go straight to the ring (only those the shaders read); the rest of each
@@ -11023,18 +11963,75 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             const D3D12_GPU_VIRTUAL_ADDRESS now = f.ring->GetGPUVirtualAddress() + vsOffset;
             const bool known = entry.frame + 1 == g_upscale.constantsFrame && !g_upscale.reset;
             motionPrevious = known ? entry.address[parity ^ 1] : now;
+            g_tstat.motion++;
+            if (known)
+                g_tstat.known++;
+            // Camera cut detection (see Upscale::cut): the frame's first kCutSamples draws with motion.
+            constexpr uint32_t kCutSamples = 48;
+            if (g_upscale.cutSamples < kCutSamples && nv >= 4)
+            {
+                float cur[16];
+                for (uint32_t i = 0; i < 4; i++)
+                    _mm_storeu_ps(cur + i * 4, _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(src + i), swap)));
+                if (known && entry.firstFrame + 1 == g_upscale.constantsFrame)
+                {
+                    float dot = 0, a2 = 0, b2 = 0;
+                    for (uint32_t i = 0; i < 16; i++)
+                    {
+                        dot += cur[i] * entry.first[i];
+                        a2 += cur[i] * cur[i];
+                        b2 += entry.first[i] * entry.first[i];
+                    }
+                    if (a2 > 0 && b2 > 0 && std::isfinite(dot))
+                    {
+                        g_upscale.cutSamples++;
+                        if (dot < 0.9f * std::sqrt(a2 * b2))
+                            g_upscale.cutHits++;
+                    }
+                }
+                memcpy(entry.first, cur, sizeof(cur));
+                entry.firstFrame = g_upscale.constantsFrame;
+            }
             entry.address[parity] = now;
             entry.frame = g_upscale.constantsFrame;
             vc->vjitter[0] = g_upscale.jitterNdc[0];
             vc->vjitter[1] = g_upscale.jitterNdc[1];
-            vc->vjitter[2] = vc->vjitter[3] = 0;
+            // Reactive scale (Upscale::reactive): draws not found in last frame are dynamic geometry. Not on the
+            // first frame after a reset, when nothing is found. REGPU_NO_REACTIVE=1 (live): no mask (A/B).
+            static LiveSwitch noReactive("REGPU_NO_REACTIVE");
+            const float reactive = !known && !g_upscale.reset && !noReactive ? 0.9f : 0.0f;
+            const uint32_t srcBlend = gpureg::Get(RB_BLENDCONTROL0) & 31; // 6, 7: source alpha and its inverse
+            const bool byAlpha = srcBlend == 6 || srcBlend == 7;
+            vc->vjitter[2] = byAlpha ? reactive : 0.0f; // by the draw's alpha
+            vc->vjitter[3] = byAlpha ? 0.0f : reactive; // by its brightness
         }
     }
     Sub(0); // index list, ring allocations, float constants
-    for (uint32_t i = 0; i < 8; i++)
-        vc->b[i] = pc->b[i] = gpureg::Get(gpureg::BoolConstants + i);
-    for (uint32_t i = 0; i < 32; i++)
-        vc->l[i] = pc->l[i] = gpureg::Get(gpureg::LoopConstants + i);
+    // Bool and loop constants only for the shaders that read them (TranslatedShader::readsBools/readsLoops):
+    // most read no bools and loops almost never, and each block was 160 bytes a draw into the write-combined
+    // ring (measured on FM2 on an FX-8350). What is skipped stays stale and is never read. Hooked draws (the
+    // game's onDraw) get all. REGPU_ALL_BOOL_LOOP=1 (live): all, as before (A/B).
+    const bool allBoolLoop = g_sw_REGPU_ALL_BOOL_LOOP || g_sw_REGPU_FULL_CONSTANT_BLOCKS || hooked;
+    const bool vsBools = allBoolLoop || vs.info.readsBools, psBools = allBoolLoop || ps.info.readsBools;
+    const bool vsLoops = allBoolLoop || vs.info.readsLoops, psLoops = allBoolLoop || ps.info.readsLoops;
+    if (vsBools || psBools)
+        for (uint32_t i = 0; i < 8; i++)
+        {
+            const uint32_t v = gpureg::Get(gpureg::BoolConstants + i);
+            if (vsBools)
+                vc->b[i] = v;
+            if (psBools)
+                pc->b[i] = v;
+        }
+    if (vsLoops || psLoops)
+        for (uint32_t i = 0; i < 32; i++)
+        {
+            const uint32_t v = gpureg::Get(gpureg::LoopConstants + i);
+            if (vsLoops)
+                vc->l[i] = v;
+            if (psLoops)
+                pc->l[i] = v;
+        }
     // Debug: REGPU_FORCE_BOOL=<index>:<0|1> forces one boolean constant for every draw.
     if (static const char* force = getenv("REGPU_FORCE_BOOL"); force)
     {
@@ -11042,8 +12039,12 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         static const bool parsed = sscanf(force, "%u:%u", &index, &value) == 2 && index < 256;
         if (parsed)
         {
-            const uint32_t bit = 1u << (index & 31);
-            vc->b[index >> 5] = pc->b[index >> 5] = value ? (pc->b[index >> 5] | bit) : (pc->b[index >> 5] & ~bit);
+            // Each block from its own words (a block not filled this draw holds stale ones).
+            const uint32_t bit = 1u << (index & 31), w = index >> 5;
+            if (vsBools)
+                vc->b[w] = value ? (vc->b[w] | bit) : (vc->b[w] & ~bit);
+            if (psBools)
+                pc->b[w] = value ? (pc->b[w] | bit) : (pc->b[w] & ~bit);
         }
     }
     Sub(1); // bools, loops
@@ -11065,8 +12066,6 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         if (g_r.physical && !noDirect && bytes >= directBytes && !DynamicBuffer(address, bytes))
         {
             NoteInPlace(address & 0x1FFFFFFF, bytes, false, C().vsHash);
-            if (g_videoShadow)
-                VideoNeeds(address & 0x1FFFFFFF, bytes, false);
             vc->vf[k][0] = address & 0x1FFFFFFF;
             vc->vf[k][1] = d1 & 3;
             vc->vf[k][2] = 1;
@@ -11090,11 +12089,56 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
                 Log("midsize: %08X %u bytes changed since frame %llu (vs %016llx ps %016llx)", address, bytes, (unsigned long long)e.first, (unsigned long long)C().vsHash, (unsigned long long)C().psHash);
             e = { g_r.frame, h };
         }
-        const UINT64 dataOffset = UploadGuest(GpuPhysToGuest(address), bytes);
+        // A draw without an index buffer (auto index) reads vertices first to first+count-1 (first: the
+        // index offset). Where the shader's fetch indices are simple arithmetic on that (ScanVertexReach),
+        // they are worked out for each vertex with this draw's constants, and only what they reach is
+        // copied. A particle ring's fetch constant spans to the ring's end, and each of its draws (8-64
+        // vertices, one particle per 4) copied 2.4 MB: 120 MB a frame, 12 fps on an FX-8350 when PGR4's
+        // cars threw sparks. Draws over 4096 vertices copy in full. REGPU_NO_VERTEX_REACH=1: always in
+        // full (read at translation).
+        uint32_t copyBytes = bytes;
+        if (indexSource == 2 && !vs.info.vertexFetchReach.empty() && bytes > 16384 && indexCount <= 4096)
+        {
+            const uint32_t first = gpureg::Get(VGT_INDX_OFFSET) & 0xFFFFFF;
+            auto constant = [](uint32_t reg, uint32_t comp) { return RegFloat(gpureg::AluConstants + reg * 4 + comp); };
+            uint64_t reach = 0;
+            bool bounded = true;
+            for (const auto& [c, stride, offset, node] : vs.info.vertexFetchReach)
+            {
+                if (c != k)
+                    continue;
+                if (node == ~0u)
+                {
+                    bounded = false;
+                    break;
+                }
+                float most = 0.0f;
+                for (uint32_t i = 0; i < std::max(indexCount, 1u); i++)
+                    most = std::max(most, EvalReachNode(vs.info.reachNodes, node, float(first + i), constant));
+                // (Not a number or past the buffer: copy it all.)
+                if (!(most >= 0.0f && most < 16777216.0f))
+                {
+                    bounded = false;
+                    break;
+                }
+                // One vertex more than the most reached, for float rounding.
+                reach = std::max<uint64_t>(reach, ((uint64_t(most) + 1) * stride + offset + 4) * 4);
+            }
+            if (bounded && reach && reach < bytes)
+                copyBytes = uint32_t(reach);
+        }
+        if (static LiveSwitch traceBig("REGPU_TRACE_BIGCOPY"); traceBig && copyBytes >= (256u << 10))
+        {
+            static std::atomic<uint32_t> n{ 0 };
+            if (n++ < 600)
+                Log("bigcopy: vf%u %08X %u bytes vs %016llx prim %u count %u src %u dma %08X size %u", k, address, copyBytes,
+                    (unsigned long long)C().vsHash, prim, indexCount, indexSource, dmaBase, dmaSize & 0xFFFFFF);
+        }
+        const UINT64 dataOffset = UploadGuest(GpuPhysToGuest(address), copyBytes);
         if (dataOffset == ~0ull)
         {
             TraceSkip("ring full", initiator);
-            g_r.skippedThisFrame++;
+            Bump(g_r.skippedThisFrame);
             return;
         }
         vc->vf[k][0] = uint32_t(dataOffset);
@@ -11233,7 +12277,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     {
         // (The shader's own index fetch can't restart a strip.)
         TraceSkip("strip cut", initiator);
-        g_r.skippedThisFrame++;
+        Bump(g_r.skippedThisFrame);
         return;
     }
     if (indexedCount)
@@ -11247,8 +12291,6 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         vc->vte[1] = 1u | (prim == 6 ? 2u : 0u) | (prim == 13 ? 64u : 0u) | (is32 ? 4u : 0u) | (indexSource == 2 ? 8u : 0u) | ((dmaSize >> 30) << 4);
         vc->vte[2] = dmaBase & 0x1FFFFFFF & ~(is32 ? 3u : 1u);
         vc->vte[3] = gpureg::Get(VGT_INDX_OFFSET);
-        if (g_videoShadow && indexSource != 2)
-            VideoNeeds(vc->vte[2], indexCount * (is32 ? 4u : 2u) + 4, true);
     }
     // The window scissor marks a tall pass (PassHeight); this draw may be its first, so check before the
     // target size is taken (else the vertices are placed for 720 rows in a taller viewport: a one-off 1024-row
@@ -11267,6 +12309,9 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     memset(vc->vuser, 0, sizeof(vc->vuser));
     if (const auto onDraw = regpu::GetHost().onDraw; onDraw && (vs.tag || ps.tag))
         onDraw(C().vsHash, C().psHash, vs.tag, ps.tag, vc->c, vc->vuser);
+    float clearColour[4] = {};
+    const auto clearBeforeDraw = regpu::GetHost().clearBeforeDraw;
+    const bool clearBefore = clearBeforeDraw && (vs.tag || ps.tag) && clearBeforeDraw(C().vsHash, C().psHash, vs.tag, ps.tag, clearColour);
     pc->info[1] = (gpureg::Get(SQ_PROGRAM_CNTL) >> 18) & 1 ? (gpureg::Get(SQ_CONTEXT_MISC) >> 8) & 0xFF : 0xFF;
 
     const uint32_t colorControl = gpureg::Get(RB_COLORCONTROL);
@@ -11319,8 +12364,21 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // clearing all 32 was 1 KB a draw (3.5% of the command processor in PGR4's races on an FX-8350).
     {
         const size_t clear = g_sw_REGPU_FULL_CONSTANT_BLOCKS ? 32 : usedSlots ? 32 - uint32_t(__builtin_clz(usedSlots)) : 0;
-        memset(pc->tinfo, 0, clear * sizeof(pc->tinfo[0]));
-        memset(pc->tbias, 0, clear * sizeof(pc->tbias[0]));
+        // A wide, sparse set only clears its gaps: the loop below writes every used slot. A few low slots
+        // keep the two memsets, which are cheaper than a loop. REGPU_SLOT_CLEAR_ALL=1: always the memsets.
+        static LiveSwitch slotClearAll("REGPU_SLOT_CLEAR_ALL");
+        if (clear <= 8 || g_sw_REGPU_FULL_CONSTANT_BLOCKS || slotClearAll)
+        {
+            memset(pc->tinfo, 0, clear * sizeof(pc->tinfo[0]));
+            memset(pc->tbias, 0, clear * sizeof(pc->tbias[0]));
+        }
+        else
+            for (uint32_t m = ~usedSlots & uint32_t((1ull << clear) - 1); m; m &= m - 1)
+            {
+                const uint32_t s = uint32_t(__builtin_ctz(m));
+                memset(pc->tinfo[s], 0, sizeof(pc->tinfo[0]));
+                memset(pc->tbias[s], 0, sizeof(pc->tbias[0]));
+            }
     }
     bool vrSamplesStereo = false;
     if (g_bindingsFrame != g_r.frame || g_bindingsEpoch != g_resolveEpoch)
@@ -11339,7 +12397,19 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             bindingKey = (bindingKey ^ d) * 0x100000001B3ull;
         SlotBinding& memo = g_bindings[(bindingKey ^ bindingKey >> 29) & (kBindingSlots - 1)];
         static const bool noSlotMemo = getenv("REGPU_NO_SLOT_MEMO") != nullptr || getenv("REGPU_DUMP_PS_TEXTURES") != nullptr;
-        if (!noSlotMemo && memo.frame == g_r.frame && memo.epoch == g_resolveEpoch && memcmp(memo.fetch, fetch.dwords, sizeof(memo.fetch)) == 0)
+        bool reuse = !noSlotMemo && memo.frame == g_r.frame && memcmp(memo.fetch, fetch.dwords, sizeof(memo.fetch)) == 0;
+        if (reuse && memo.epoch != g_resolveEpoch)
+        {
+            // A resolve since. A plain 2D texture's binding came from this frame's GetTexture and BindlessIndex
+            // maps, so it still holds unless a resolve now covers its address or the scene scale changed the
+            // LOD bias; every resolve used to rebuild all of them. ResolvedFor last: it only runs for candidates.
+            // REGPU_BINDING_EPOCH_STRICT=1 (live): rebuilt after every resolve, as before (A/B).
+            static LiveSwitch epochStrict("REGPU_BINDING_EPOCH_STRICT");
+            reuse = memo.resolveFree && !epochStrict && !RendererTracing() && memo.lodShift == LodShift() && !ResolvedFor(fetch);
+            if (reuse)
+                memo.epoch = g_resolveEpoch;
+        }
+        if (reuse)
         {
             memcpy(pc->tinfo[slot], memo.tinfo, sizeof(memo.tinfo));
             memcpy(pc->tbias[slot], memo.tbias, sizeof(memo.tbias));
@@ -11421,10 +12491,19 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
                 if (sel < 4 && ((fetch.dwords[0] >> (2 + 2 * sel)) & 3) == 3)
                     gammaMask |= 1u << c;
             }
+            // A gamma-signed fetch of an image copied from a plain k_8_8_8_8 surface reads it as it is. FH1's menu
+            // videos draw to one and grade it with such a fetch: decoded, their dark half came out far below stock's
+            // (FH1R #685), and cancelling the decode matched stock's curve. REGPU_PLAIN_RESOLVE_GAMMA=1: decoded.
+            static LiveSwitch plainGamma("REGPU_PLAIN_RESOLVE_GAMMA");
+            if (resolvedPtr && resolvedPtr->plain8888 && !plainGamma)
+                gammaMask = 0;
             ti[0] |= gammaMask << 24;
         }
         if (!clamp && !oldClamp)
             ti[0] |= (clampX ? 1u << 18 : 0u) | (clampY ? 1u << 19 : 0u);
+        // An image resolved from a wide pass this frame: lookups follow the draw's squeeze (hlsl.cpp gWideSqueeze).
+        if (g_drawSamplesResolve && WidePass() && !KeepResolveWide())
+            ti[0] |= 1u << 14;
         // Anisotropy the fetch asks for (dword 3 bits 25-27: 2 = 2x .. 5 = 16x), for the linear wrapping
         // sampler: bits 20-22 pick s4-s7 (hlsl.cpp). Only with REGPU_ANISO_FROM_FETCH (else s0 is 16x).
         if (const uint32_t aniso = (fetch.dwords[3] >> 25) & 7; AnisoFromFetch() && !point && !clamp && aniso >= 2 && aniso <= 5)
@@ -11444,8 +12523,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         // Below the output resolution (a temporal upscaler's scene) the mips are biased sharper by log2 of the
         // scale (-0.58 at 67%), as upscalers ask, so the upscaled image keeps the output's texture detail
         // (from the FM4 port). REGPU_NO_LOD_BIAS=1 (live): the fetch's bias alone.
-        static LiveSwitch noLodBias("REGPU_NO_LOD_BIAS");
-        tb[0] = fetch.LodBias() + (g_sceneScale < 1.0f && !noLodBias ? std::log2(g_sceneScale) : 0.0f);
+        const float lodShift = LodShift();
+        tb[0] = fetch.LodBias() + lodShift;
         uint32_t descriptors = index;
         memo.vrStereo = false;
         if (vr::Enabled())
@@ -11468,6 +12547,11 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         }
         ti[1] = fetch.Width();
         ti[2] = fetch.Height();
+        // Nothing for the shader to do but sample (hlsl.cpp, REGPU_PLAIN_TEXTURES): x only a filter and an anisotropy,
+        // no swizzle or the plain one, the whole image. Bit 31 of the width.
+        if (PlainTextures() && !cube && !volume && !(ti[0] & ~0x00700003u) && (!(ti[3] >> 31) || ((ti[3] >> 8) & 0xFFF) == 0x688) && tb[2] == 1.0f &&
+            tb[3] == 1.0f && ti[1] && ti[2])
+            ti[1] |= 1u << 31;
         memcpy(memo.fetch, fetch.dwords, sizeof(memo.fetch));
         memo.frame = g_r.frame;
         memo.epoch = g_resolveEpoch;
@@ -11476,6 +12560,10 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         memcpy(pc->tinfo[slot], ti, sizeof(ti));
         memcpy(pc->tbias[slot], tb, sizeof(tb));
         memo.samplesResolve = g_drawSamplesResolve;
+        // Revivable after a resolve (above) on two assumptions: only Resolve() bumps g_resolveEpoch, and
+        // GetTexture's non-resolve path depends only on per-frame state (its frame maps, the texture checks).
+        memo.resolveFree = !cube && !volume && texture && !resolvedPtr && !memo.samplesResolve && !RendererTracing();
+        memo.lodShift = lodShift;
         g_drawSamplesResolve |= samplesBefore;
     }
     pc->info[2] = 0;
@@ -11502,6 +12590,35 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         auto readsSrcAlpha = [](uint32_t f) { return f == 6 || f == 7 || f == 16; };
         if (!noAlpha2 && (format == 3 || format == 12) && !readsSrcAlpha(srcFactor) && !readsSrcAlpha(dstFactor))
             pc->info[2] |= 32u;
+        // Min / max blending (comb functions 2, 3). Inferred, not measured on a console: the Xenos
+        // applies the blend factors before a min / max, max(src * srcFactor, dst * dstFactor), as XNA
+        // documents it; Direct3D's output merger takes the colours without the factors. A
+        // title draws blinking text with MAX and SRC_ALPHA / ONE from an image whose transparent texels
+        // are white with alpha 0: without the factor the whole quad came out white. A SRC_ALPHA source
+        // factor (SRC_COLOR too for the alpha channel, where it is the source alpha) is applied in the
+        // pixel shader (pinfo.z bits 17 colour, 18 alpha); ONE needs nothing. The alpha is not multiplied
+        // when a colour operation other than min / max reads the source alpha (its factor would become
+        // alpha squared). Other source factors, and every destination factor but ONE, are ignored (logged
+        // once; a SRC_ALPHA source is still applied beside them). The motion variant's reactive mask
+        // (MotionVariant) reads the output after this, so a min / max draw feeds it the multiplied
+        // colour or alpha. REGPU_NO_MINMAX_FACTORS=1: the factors ignored, as before (A/B).
+        static LiveSwitch noMinMaxFactors("REGPU_NO_MINMAX_FACTORS");
+        const uint32_t opC = (blend >> 5) & 7, srcA = (blend >> 16) & 0x1F, opA = (blend >> 21) & 7, dstA = (blend >> 24) & 0x1F;
+        const bool colorMinMax = opC == 2 || opC == 3, alphaMinMax = opA == 2 || opA == 3;
+        if (!noMinMaxFactors && edramMode != 5 && (colorMinMax || alphaMinMax))
+        {
+            const bool colorReadsSrcAlpha = !colorMinMax && (readsSrcAlpha(srcFactor) || readsSrcAlpha(dstFactor));
+            const bool alphaSrcIsSrcAlpha = srcA == 6 || srcA == 4;
+            if (colorMinMax && srcFactor == 6)
+                pc->info[2] |= 1u << 17;
+            if (alphaMinMax && alphaSrcIsSrcAlpha && !colorReadsSrcAlpha)
+                pc->info[2] |= 1u << 18;
+            const bool colorEmulated = !colorMinMax || ((srcFactor == 6 || srcFactor == 1) && dstFactor == 1);
+            const bool alphaEmulated = !alphaMinMax || (((alphaSrcIsSrcAlpha && !colorReadsSrcAlpha) || srcA == 1) && dstA == 1);
+            static std::atomic<bool> minMaxLogged{ false };
+            if ((!colorEmulated || !alphaEmulated) && !minMaxLogged.exchange(true))
+                Log("renderer: min / max blending with factors that are not emulated (RB_BLENDCONTROL0 %08X): a SRC_ALPHA source factor is applied (SRC_COLOR too for alpha, unless a colour blend other than min / max reads the source alpha); other source factors and every destination factor but ONE are ignored (logged once)", blend);
+        }
     }
     // A vertex shader that allocates interpolators but exports none (depth-only shaders end with an
     // empty export) leaves the pixel shader's inputs to whatever the hardware's parameter cache
@@ -11516,9 +12633,24 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // tyre smoke came out as hard-edged grey shapes. REGPU_NO_ALPHA_DITHER=1: D3D's coverage.
     if (static LiveSwitch noAlphaDither("REGPU_NO_ALPHA_DITHER"); !noAlphaDither && g_msaa == 1 && edramMode != 5 && (colorControl >> 4) & 1)
         pc->info[2] |= 64u | (colorControl >> 24) << 8;
-    // HUD and menus sample ordinary textures; full-screen layers sample resolved targets
-    // and must keep spanning the width (squeezing them warped the image outside 16:9).
-    vc->vwide[3] = g_drawSamplesResolve ? 0.0f : 1.0f;
+    // The pixel position register (PsParamGen) holds the pixel's integer position, D3D9's convention
+    // (Xenia: the host pixel rounded down, then the render scale undone); the host pixel's centre was
+    // half a host pixel past it. Screen-space lookups that add half a texel then read past the pixel's
+    // own texel (at 1.5, FH1's shadow passes' depth fetches one row apart could fall on one host row).
+    // Bit 16 (bit 6 is the alpha dither). REGPU_OLD_PIXEL_POS=1: the centre (A/B).
+    if (static LiveSwitch oldPixelPos("REGPU_OLD_PIXEL_POS"); !oldPixelPos)
+        pc->info[2] |= 1u << 16;
+    // vwide.w: 1 flat draws squeezed into the centred 16:9 area, vertices on or past the side edges kept (hlsl.cpp);
+    // 2: vertices past the side edges are squeezed too, for the draws the game names (Host::wideSqueezeEdges: text
+    // running off the screen); REGPU_WIDE_SQUEEZE_EDGES=1: for every draw (diagnostic). REGPU_NO_WIDE_SQUEEZE_EDGES=1: none.
+    static LiveSwitch squeezeEdges("REGPU_WIDE_SQUEEZE_EDGES"), noSqueezeEdges("REGPU_NO_WIDE_SQUEEZE_EDGES");
+    const auto squeezeAsked = regpu::GetHost().wideSqueezeEdges;
+    const bool edgesIn = squeezeEdges || (!noSqueezeEdges && squeezeAsked && squeezeAsked(C().vsHash, C().psHash));
+    // Draws sampling an image resolved from a wide pass this frame are squeezed too, their lookups in it alike
+    // (tinfo bit 14, hlsl.cpp gWideSqueeze): a menu panel the title draws off-screen and then puts on the screen
+    // landed 4/3 too wide, its dark backing spilling past the panel (PGR4's lobby and options).
+    // REGPU_WIDE_KEEP_RESOLVE=1: such draws keep the full width, unsqueezed (as before).
+    vc->vwide[3] = g_drawSamplesResolve && KeepResolveWide() ? 0.0f : edgesIn ? 2.0f : 1.0f;
     // VR: both eyes in this draw, or one image?
     // (Only a query's own invisible draws stay in one eye: they count samples once. A draw that writes colour
     // inside a query must reach both eyes: the menus' whole backdrop is drawn in one.)
@@ -11622,7 +12754,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (scissor.right <= scissor.left || scissor.bottom <= scissor.top)
     {
         TraceSkip("empty scissor", initiator);
-        g_r.skippedThisFrame++;
+        Bump(g_r.skippedThisFrame);
         return;
     }
     D3D12_RECT hostScissor = ToHost(scissor);
@@ -11709,6 +12841,23 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         ds.stencilRef = ref;
         C().list->OMSetStencilRef(ref);
     }
+    // The game asked for the colour target to be cleared before this draw (Host::clearBeforeDraw).
+    if (clearBefore)
+        C().list->ClearRenderTargetView(C().rtv, clearColour, 1, &hostScissor);
+    // The EDRAM is one memory: a depth-only draw (mode 5) writing depth and stencil FF at the colour
+    // surface's own base leaves its tiles reading white as colour. FH1 starts its night light buffer
+    // this way (a rectangle at depth 1): left black, every pixel decoded as full light.
+    // REGPU_NO_ALIASED_DEPTH_FILL=1: colour keeps its contents (A/B).
+    {
+        static LiveSwitch noAliasedFill("REGPU_NO_ALIASED_DEPTH_FILL");
+        const uint32_t depthControl = gpureg::Get(RB_DEPTHCONTROL);
+        if (!noAliasedFill && (gpureg::Get(RB_MODECONTROL) & 7) == 5 && (depthControl & 7) == 7 && ((depthControl >> 4) & 7) == 7 &&
+            (gpureg::Get(RB_STENCILREFMASK) & 0xFF) == 0xFF && ((gpureg::Get(RB_COLOR_INFO) ^ gpureg::Get(RB_DEPTH_INFO)) & 0xFFF) == 0)
+        {
+            const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            C().list->ClearRenderTargetView(C().rtv, white, 1, &hostScissor);
+        }
+    }
     {
         // RB_BLEND_RED..ALPHA: the constant colour for blend factors 12-15.
         const float factor[4] = { RegFloat(0x2105), RegFloat(0x2106), RegFloat(0x2107), RegFloat(0x2108) };
@@ -11728,8 +12877,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (motion != ds.motionTargets)
     {
         ds.motionTargets = motion;
-        const D3D12_CPU_DESCRIPTOR_HANDLE targets[2] = { C().rtv, g_upscale.motionRtv };
-        C().list->OMSetRenderTargets(motion ? 2 : 1, targets, FALSE, &C().dsv);
+        const D3D12_CPU_DESCRIPTOR_HANDLE targets[3] = { C().rtv, g_upscale.motionRtv, g_upscale.reactiveRtv };
+        C().list->OMSetRenderTargets(motion ? 3 : 1, targets, FALSE, &C().dsv);
     }
     if (pso != ds.pso)
     {
@@ -11825,7 +12974,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         const size_t vsFrom = hooked ? 0 : offsetof(VSConstants, b), psFrom = offsetof(PSConstants, b);
         auto put = [](void* ring, const void* stage, size_t from, size_t to) {
             if (to > from)
-                memcpy(static_cast<uint8_t*>(ring) + from, static_cast<const uint8_t*>(stage) + from, to - from);
+                HotCopy(static_cast<uint8_t*>(ring) + from, static_cast<const uint8_t*>(stage) + from, to - from);
         };
         if (fullBlocks)
         {
@@ -11839,12 +12988,37 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
                 fetches = std::max(fetches, k + 1);
             const size_t layouts = std::min<size_t>(vs.info.vertexFetchLayout.size(), 32);
             const uint32_t slots = usedSlots ? 32 - uint32_t(__builtin_clz(usedSlots)) : 0;
-            put(vcRing, vc, vsFrom, offsetof(VSConstants, vf));
-            put(vcRing, vc, offsetof(VSConstants, vf), offsetof(VSConstants, vf) + fetches * sizeof(vc->vf[0]));
+            if (allBoolLoop)
+                put(vcRing, vc, vsFrom, offsetof(VSConstants, vf));
+            else
+            {
+                if (vsBools)
+                    put(vcRing, vc, offsetof(VSConstants, b), offsetof(VSConstants, l));
+                if (vsLoops)
+                    put(vcRing, vc, offsetof(VSConstants, l), offsetof(VSConstants, vf));
+            }
+            // The fetch entries the shader reads, each on its own: a title keeping a stream in a high fetch
+            // constant (FM2: 95) made "up to the highest" the whole 1.5 KB table on almost every draw (FM2 on the
+            // FX: 75.3 -> 87.5 fps). REGPU_VF_TABLE_COPY=1 (live): the old range.
+            if (static LiveSwitch tableCopy("REGPU_VF_TABLE_COPY"); tableCopy)
+                put(vcRing, vc, offsetof(VSConstants, vf), offsetof(VSConstants, vf) + fetches * sizeof(vc->vf[0]));
+            else
+                for (uint32_t k : vs.info.vertexFetchConstants)
+                    if (k < 96)
+                        memcpy(reinterpret_cast<uint8_t*>(vcRing) + offsetof(VSConstants, vf) + k * sizeof(vc->vf[0]), vc->vf[k], sizeof(vc->vf[0]));
             put(vcRing, vc, offsetof(VSConstants, info), offsetof(VSConstants, vfl));
             put(vcRing, vc, offsetof(VSConstants, vfl), offsetof(VSConstants, vfl) + layouts * sizeof(vc->vfl[0]));
             put(vcRing, vc, offsetof(VSConstants, vuser), vsConstantsSize);
-            put(pcRing, pc, psFrom, offsetof(PSConstants, tinfo));
+            if (allBoolLoop)
+                put(pcRing, pc, psFrom, offsetof(PSConstants, tinfo));
+            else
+            {
+                if (psBools)
+                    put(pcRing, pc, offsetof(PSConstants, b), offsetof(PSConstants, l));
+                if (psLoops)
+                    put(pcRing, pc, offsetof(PSConstants, l), offsetof(PSConstants, info));
+                put(pcRing, pc, offsetof(PSConstants, info), offsetof(PSConstants, tinfo)); // info, info2
+            }
             put(pcRing, pc, offsetof(PSConstants, tinfo), offsetof(PSConstants, tinfo) + slots * sizeof(pc->tinfo[0]));
             put(pcRing, pc, offsetof(PSConstants, tbias), offsetof(PSConstants, tbias) + slots * sizeof(pc->tbias[0]));
         }
@@ -11905,7 +13079,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             (unsigned long long)C().vsHash, (unsigned long long)C().psHash, initiator & 0x3F, list.size(), gpureg::Get(RB_BLENDCONTROL0),
             gpureg::Get(RB_COLOR_MASK) & 15, scissor.left, scissor.top, scissor.right, scissor.bottom, gpureg::Get(PA_CL_VTE_CNTL) & 0x3FF,
             int(WidePass()), int(g_drawSamplesResolve), gpureg::Get(RB_SURFACE_INFO) & 0x3FFF,
-            g_occlusionOpen ? " [in occlusion query]" : GetShader(C().vsHash, C().vsCode, false).info.memExport ? " [memexport]" : "", tex.c_str());
+            g_occlusionOpen ? " [in occlusion query]" : GetShader(C().vsHash, *C().vsCode, false).info.memExport ? " [memexport]" : "", tex.c_str());
         Log("    host: scissor %ld,%ld-%ld,%ld viewport %g,%g %gx%g depth %p colour %p (bases %03X %03X)", hostScissor.left, hostScissor.top,
             hostScissor.right, hostScissor.bottom, vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height, static_cast<void*>(C().depth.Get()),
             static_cast<void*>(C().color.Get()), C().depthBase, C().colorBase);
@@ -12103,7 +13277,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (C().worker)
         C().draws++;
     else
-        g_r.drawsThisFrame++;
+        Bump(g_r.drawsThisFrame);
     // REGPU_SUBMIT_DRAWS=<n>: submit the frame so far every n draws (never inside an occlusion query), so
     // the GPU starts on it while the rest is recorded (pgr4-native). Off by default: FM2's race, already
     // GPU-bound, lost 4-17% at n = 128-512. It may help a game whose GPU waits on recording.
@@ -12171,9 +13345,9 @@ void BenchmarkWriteReport(const char* path)
         }
     }
     const Settings& st = GetSettings();
-    static const char* upscalers[] = { "off", "FSR 1", "FSR 3", "DLSS" };
+    static const char* upscalers[] = { "off", "FSR 1", "FSR 3", "DLSS", "FSR 4" };
     static const char* qualities[] = { "native (AA)", "quality", "balanced", "performance", "ultra performance" };
-    std::string upscaler = upscalers[std::min<uint32_t>(uint32_t(st.upscaler), 3)];
+    std::string upscaler = upscalers[std::min<uint32_t>(uint32_t(st.upscaler), 4)];
     if (st.upscaler != Settings::Upscaler::Off)
         upscaler += std::string(", ") + qualities[std::min<uint32_t>(st.quality, 4)];
 
@@ -12766,6 +13940,20 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     PrecompileAll();
     WarmupStep();
     BeginFrameIfNeeded();
+    // Temporal upscalers: whether this frame had a 3D scene of its own (see Upscale::sceneOk).
+    if (TemporalUpscalerChosen(GetSettings()))
+    {
+        const bool sceneOk = g_upscale.fullResolveBase != ~0u && g_upscale.fullResolveBase != frontBuffer;
+        if (sceneOk != g_upscale.sceneOk)
+        {
+            static uint32_t logged = 0;
+            if (logged++ < 20)
+                Log("temporal: frame %llu %s: the temporal upscaler is %s from the next frame", (unsigned long long)g_r.frame,
+                    sceneOk ? "has a 3D scene of its own" : "draws straight into the front buffer", sceneOk ? "on" : "off (full size)");
+            g_upscale.reset = true; // no usable history across the change
+        }
+        g_upscale.sceneOk = sceneOk;
+    }
     // A frame that rendered small but never resolved a scene (a menu): upscale what it shows
     // and stay at full size for a while (menus are drawn sharp at full size).
     if (g_scenePhase && !g_upscale.switchedThisFrame)
@@ -12808,7 +13996,25 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     // VR: the desktop window mirrors the left eye. REGPU_VR_NO_MIRROR=1 (live) stops it; measured slower on the
     // simulator at 5120 an eye (60 against 74 FPS on the race grid), so it stays on.
     static LiveSwitch vrNoMirror("REGPU_VR_NO_MIRROR");
-    const bool presenting = fromResolve && !vrNoMirror && PresenterRecordCopy(C().list->Real(), shown, overlay, kOverlayW, kOverlayH);
+    if (fromResolve)
+        if (ID3D12Resource* view = ViewFrontBuffer(shown))
+            shown = view;
+    static LiveSwitch asyncFrameEnd("REGPU_ASYNC_FRAME_END");
+    // (The host presents: no copy; it is handed the picture after the submission, below, so not the async end.)
+    const bool asyncEnd = asyncFrameEnd && !PresenterHostPresents() && !vr::Enabled();
+    struct AsyncEnd
+    {
+        bool copy = false;
+        ID3D12Resource *shown = nullptr, *overlay = nullptr;
+        UINT64 fence = 0;
+    };
+    static AsyncEnd asyncEnds[kFrames];
+    AsyncEnd& end = asyncEnds[g_r.frameIndex];
+    bool presenting = false;
+    if (asyncEnd)
+        end = { fromResolve, shown, overlay, 0 };
+    else
+        presenting = !PresenterHostPresents() && fromResolve && !vrNoMirror && PresenterRecordCopy(C().list->Real(), shown, overlay, kOverlayW, kOverlayH);
     // VR: the frame's eyes to the runtime's images.
     // (The front buffer is read here, not by a draw: this is what keeps its right eye's resolve coming.)
     if (vr::Enabled() && fromResolve)
@@ -12828,8 +14034,11 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     {
         // F12 in the game window: capture the next frame (frame.png, the resolves in out\res,
         // and the frame's draws in out/play.log) to report rendering bugs.
+        // REGPU_NO_CAPTURE_KEY=1: the key does nothing (a host whose game uses F12 itself); the debug
+        // server's capture still works.
+        static LiveSwitch noCaptureKey("REGPU_NO_CAPTURE_KEY");
         static bool wasDown = false;
-        const bool down = (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
+        const bool down = !noCaptureKey && (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
         DWORD pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
         if (down && !wasDown && pid == GetCurrentProcessId())
@@ -12989,26 +14198,65 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     if (g_occlusionOpen)
         EndOcclusionQuery();
     // The frame's occlusion counts, in one copy (ResolveOcclusion): every query in the range has ended,
-    // in this list or one executed before it.
+    // in this list or one executed before it. (g_r.frame has already moved on to the next frame above:
+    // comparing with it skipped the copy, and every real query read back 0, a light flare never shown.)
     static LiveSwitch resolveEach("REGPU_RESOLVE_EACH_QUERY");
-    if (!resolveEach && g_occlusionHeap && g_occlusionFrame == g_r.frame && g_occlusionCount > 0)
+    if (!resolveEach && g_occlusionHeap && g_occlusionFrame + 1 == g_r.frame && g_occlusionCount > 0)
     {
         const UINT first = g_r.frameIndex * kOcclusionPerFrame;
         C().list->ResolveQueryData(g_occlusionHeap.Get(), D3D12_QUERY_TYPE_OCCLUSION, first, g_occlusionCount, g_occlusionReadback.Get(), UINT64(first) * 8);
     }
-    C().list->Close();
-    ID3D12CommandList* lists[] = { C().list->Real() };
+    if (asyncEnd)
     {
-        LARGE_INTEGER qpc;
-        QueryPerformanceCounter(&qpc);
-        Frame().qpcSwap = qpc.QuadPart;
+        // The fence value is taken here, in order with the other signals (which flush this first).
+        Frame().fence = g_r.nextFence++;
+        end.fence = Frame().fence;
+        g_asyncEndPending.store(true, std::memory_order_release);
+        C().list->Call(
+            [](ID3D12GraphicsCommandList* l, void* ctx) {
+                const AsyncEnd& e = *static_cast<const AsyncEnd*>(ctx);
+                t_inAsyncEnd = true;
+                const bool show = e.copy && PresenterRecordCopy(l, e.shown, e.overlay, kOverlayW, kOverlayH);
+                l->Close();
+                ID3D12CommandList* lists[] = { l };
+                SubmitLists(1, lists);
+                if (show)
+                    PresenterPresentAsync();
+                g_r.queue->Signal(g_r.fence.Get(), e.fence);
+                t_inAsyncEnd = false;
+                g_asyncEndPending.store(false, std::memory_order_release);
+            },
+            &end);
+        g_asyncFrameEnded = true;
     }
-    SubmitLists(1, lists);
-    Frame().fence = g_r.nextFence++;
-    g_r.queue->Signal(g_r.fence.Get(), Frame().fence);
-    vr::Publish(g_r.fence.Get(), Frame().fence);
-    if (presenting)
-        PresenterPresent();
+    else
+    {
+        C().list->Close();
+        ID3D12CommandList* lists[] = { C().list->Real() };
+        {
+            LARGE_INTEGER qpc;
+            QueryPerformanceCounter(&qpc);
+            Frame().qpcSwap = qpc.QuadPart;
+        }
+        SubmitLists(1, lists);
+        if (PresenterHostPresents())
+        {
+            // Every swap, with or without a picture. `shown` in the state the list leaves it: the resolved
+            // and the graded image were put back above; the enhanced one and the REGPU_VIEW_* one stay copy
+            // sources.
+            D3D12_RESOURCE_STATES shownState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            if (shown == image)
+                shownState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            else if (shown == graded)
+                shownState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            HostPresent(regpu::PresentImage::Kind::Frame, fromResolve ? shown : nullptr, shownState, overlay);
+        }
+        else if (presenting)
+            PresenterPresentAsync(); // on the presenter's thread: Present was 4-5% of FM2's command processor
+        Frame().fence = g_r.nextFence++;
+        g_r.queue->Signal(g_r.fence.Get(), Frame().fence);
+        vr::Publish(g_r.fence.Get(), Frame().fence);
+    }
     overwrite::EndFrame(g_r.frameIndex, Frame().fence, g_r.frame);
     g_r.listOpen = false;
 
@@ -13167,6 +14415,9 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     g_r.frameIndex = (g_r.frameIndex + 1) % kFrames;
 }
 
+const std::atomic<uint64_t>& g_rendererHotkeyFrame = g_hotkeyFrame;
+const uint64_t& g_rendererTraceDrawsEnv = g_traceDrawsEnv;
+const uint64_t& g_rendererFrame = g_r.frame;
 bool RendererTracing()
 {
     const uint64_t traceFrame = TraceFrame();
@@ -13220,6 +14471,7 @@ uint64_t RendererEditPixelShader(uint64_t hash, const std::string& expr)
         g_psEditAlias[hash] = alias;
         g_psEditExpr[alias] = expr;
         g_psEditEver.insert(alias);
+        g_psEditMade.store(true, std::memory_order_relaxed);
     }
     g_psEdits = !g_psEditAlias.empty();
     return alias;
@@ -13304,3 +14556,4 @@ void regpu::VrCameraTurned(const float forward[3], const float rows[9])
     memcpy(t.key, key, sizeof(key));
     memcpy(t.rows, rows, sizeof(t.rows));
 }
+float regpu::WideAspect() { return GameAspect(); }

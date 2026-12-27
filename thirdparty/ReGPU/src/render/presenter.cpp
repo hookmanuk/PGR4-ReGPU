@@ -4,6 +4,7 @@
 // whose shade pulses with the frame count, proving the path end to end.
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -13,10 +14,14 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include "live_switch.h"
 #include "log.h"
 #include "render/presenter.h"
 #include "settings.h"
 #include "vr/vr.h"
+#include "live_switch.h"
+
+static void WaitAsyncPresent(); // with PresenterPresentAsync
 
 using Microsoft::WRL::ComPtr;
 
@@ -94,12 +99,61 @@ std::mutex g_deviceMutex;
 ComPtr<ID3D12Device> g_device;
 ComPtr<ID3D12CommandQueue> g_queue;
 std::atomic<bool> g_rendererActive{ false };
+bool g_hostPresents = false; // Host::presentImage in use (PresenterInit, before the renderer's thread starts)
+
+// The GPU to draw on: the high-performance one. On a laptop with two (NVIDIA Optimus, AMD switchable
+// graphics) Direct3D's default adapter is the integrated GPU unless the executable exports
+// NvOptimusEnablement / AmdPowerXpressRequestHighPerformance, which a plugin DLL cannot do for its host.
+// REGPU_ADAPTER=<n> picks the n-th adapter in that order instead (0 is the first). Null when none
+// makes a feature level 12.0 device: D3D12CreateDevice then takes the default.
+ComPtr<IDXGIAdapter1> PickAdapter()
+{
+    ComPtr<IDXGIFactory6> factory;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))))
+        return nullptr;
+    const char* wanted = getenv("REGPU_ADAPTER");
+    const int pick = wanted && *wanted ? atoi(wanted) : -1;
+    ComPtr<IDXGIAdapter1> chosen;
+    for (UINT i = 0;; i++)
+    {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))))
+            break;
+        DXGI_ADAPTER_DESC1 desc{};
+        adapter->GetDesc1(&desc);
+        char name[128] = {};
+        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
+        const bool software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE;
+        const bool usable = !software && SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr));
+        Log("presenter: adapter %u: %s (vendor %04X, %llu MB dedicated)%s", i, name, desc.VendorId,
+            (unsigned long long)(desc.DedicatedVideoMemory >> 20), software ? ", software" : usable ? "" : ", no feature level 12.0");
+        if (usable && !chosen && (pick < 0 || int(i) == pick))
+            chosen = adapter;
+    }
+    return chosen;
+}
 
 void EnsureDevice()
 {
     std::lock_guard lock(g_deviceMutex);
     if (g_device)
         return;
+    // The host's device and queue (Config::hostDevice, hostQueue): ReGPU renders on them and holds its
+    // own reference. No adapter is chosen (the host chose it), and the debug layer, GPU-based validation
+    // and DRED below act only before a device exists, so they are the host's to turn on.
+    const Settings& settings = GetSettings();
+    if (settings.hostDevice || settings.hostQueue)
+    {
+        if (!settings.hostDevice || !settings.hostQueue)
+            Fatal("presenter: Config::hostDevice and hostQueue are set together or not at all (only %s is set)",
+                settings.hostDevice ? "hostDevice" : "hostQueue");
+        g_device = static_cast<ID3D12Device*>(settings.hostDevice);
+        g_queue = static_cast<ID3D12CommandQueue*>(settings.hostQueue);
+        Log("presenter: using the host's device and queue");
+        if (getenv("REGPU_D3D12_DEBUG") || getenv("REGPU_DRED") || getenv("REGPU_ADAPTER"))
+            Log("presenter: REGPU_D3D12_DEBUG, REGPU_DRED and REGPU_ADAPTER do nothing (the host made the device)");
+        return;
+    }
     if (getenv("REGPU_D3D12_DEBUG"))
     {
         ComPtr<ID3D12Debug> debug;
@@ -133,15 +187,27 @@ void EnsureDevice()
             Log("presenter: device-removed breadcrumbs and page-fault reporting on (REGPU_DRED)");
         }
     }
-    ComPtr<IDXGIAdapter1> vrAdapter;
+    ComPtr<IDXGIAdapter1> adapter;
     if (LUID luid{}; vr::AdapterLuid(&luid))
     {
         // The runtime names the adapter the headset is on.
         ComPtr<IDXGIFactory4> factory;
         if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))))
-            factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&vrAdapter));
+            factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
     }
-    Check(D3D12CreateDevice(vrAdapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_device)), "D3D12CreateDevice");
+    if (!adapter)
+        adapter = PickAdapter();
+    Check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_device)), "D3D12CreateDevice");
+    if (adapter)
+    {
+        DXGI_ADAPTER_DESC1 desc{};
+        adapter->GetDesc1(&desc);
+        char name[128] = {};
+        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
+        Log("presenter: drawing on %s", name);
+    }
+    else
+        Log("presenter: drawing on the default adapter");
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     Check(g_device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_queue)), "CreateCommandQueue");
@@ -240,12 +306,20 @@ void CreateWindowAndDevice()
         SizeWindow(g_p.window, vr::Enabled() ? 800 : outW, vr::Enabled() ? 800 * outH / outW : outH);
         ShowWindow(g_p.window, SW_SHOW);
     }
-    // Both modes present into a child window, so regpu::SetFullscreen can switch while the game runs
-    // without a new swap chain.
+    // The swap chain goes on the window itself, except fullscreen at an aspect ratio other than the display's:
+    // there the picture is a child window between black bars (LayoutSurface). A child covering the whole
+    // display showed black while focused on an AMD card (FM2 report #59). Switching live into fullscreen at
+    // another aspect ratio stretches the picture until the next start.
     if (!settings.hostWindow)
     {
-        g_p.surface = CreateWindowExW(0, L"regpu", nullptr, WS_CHILD | WS_VISIBLE | WS_DISABLED, 0, 0, 1, 1, g_p.window, nullptr, wc.hInstance, nullptr);
-        LayoutSurface();
+        RECT client{};
+        GetClientRect(g_p.window, &client);
+        if (g_p.fullscreen && int64_t(client.right) * outH != int64_t(client.bottom) * outW)
+        {
+            g_p.surface = CreateWindowExW(0, L"regpu", nullptr, WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, g_p.window, nullptr, wc.hInstance, nullptr);
+            LayoutSurface();
+        }
+        Log("presenter: picture in %s", g_p.surface ? "a child window (black bars)" : "the game window");
     }
 
     ComPtr<IDXGIFactory4> factory;
@@ -317,6 +391,7 @@ void Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RE
 
 void DrawFrame(uint64_t frame)
 {
+    WaitAsyncPresent();
     const UINT i = g_p.swapChain->GetCurrentBackBufferIndex();
     if (g_p.fence->GetCompletedValue() < g_p.fenceValues[i])
     {
@@ -402,9 +477,38 @@ void RenderThread()
 
 void PresenterInit()
 {
+    // ReGPU's own references to the host's device and queue (Config::hostDevice, hostQueue), taken
+    // now, with or without a host presenter and headless too: the host need keep them alive only until
+    // Start has returned. A pair set by half stops here. Without a host device nothing happens here
+    // (ReGPU's own device is created on first use, as before).
+    if (GetSettings().hostDevice || GetSettings().hostQueue)
+        EnsureDevice();
     if (getenv("REGPU_HEADLESS"))
         return;
+    // Host::presentImage: the host presents, so no thread, window or swap chain here. Its window
+    // (Config::hostWindow) still answers PresenterHasFocus and SetWindowSize. Decided once, here:
+    // REGPU_NO_HOST_PRESENT is read at Start only.
+    if (regpu::GetHost().presentImage)
+    {
+        static LiveSwitch off("REGPU_NO_HOST_PRESENT");
+        if (!off)
+        {
+            // The host's present is ordered against ReGPU's writes only by going on the queue ReGPU
+            // renders on (no fence is handed over), so that queue must be the host's.
+            if (!GetSettings().hostDevice || !GetSettings().hostQueue)
+                Fatal("presenter: Host::presentImage needs Config::hostDevice and Config::hostQueue (the host presents on the queue ReGPU renders on)");
+            g_hostPresents = true;
+            g_p.window = HWND(GetSettings().hostWindow);
+            Log("presenter: the host presents (no swap chain)");
+            return;
+        }
+    }
     std::thread(RenderThread).detach();
+}
+
+bool PresenterHostPresents()
+{
+    return g_hostPresents;
 }
 
 void PresenterSubmitFrame(uint64_t frame)
@@ -424,6 +528,7 @@ bool PresenterHasFocus()
 // The swap chain to a new output size (the renderer's ApplyOutputSize, the host GPU idle).
 void PresenterResize(uint32_t width, uint32_t height)
 {
+    WaitAsyncPresent();
     if (!g_p.swapChain)
         return;
     for (auto& b : g_p.backBuffers)
@@ -446,7 +551,15 @@ void PresenterResize(uint32_t width, uint32_t height)
 
 void regpu::SetFullscreen(bool on)
 {
-    if (!g_p.window || !g_p.surface || g_p.fullscreen == on)
+    // The host presents: ReGPU has no swap chain or window of its own to change. The early return below
+    // already makes the call do nothing then (the window is null or the host's); this one is here for its
+    // log line, so a host can see why nothing happened. Config::fullscreen is left as it is.
+    if (g_hostPresents)
+    {
+        Log("presenter: SetFullscreen(%s) ignored: the host presents", on ? "true" : "false");
+        return;
+    }
+    if (!g_p.window || GetSettings().hostWindow || g_p.fullscreen == on)
         return;
     g_p.fullscreen = on;
     GetSettings().fullscreen = on;
@@ -507,6 +620,7 @@ bool PresenterRecordCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* src, I
 {
     if (!g_p.ready)
         return false;
+    WaitAsyncPresent();
     const UINT i = g_p.swapChain->GetCurrentBackBufferIndex();
     ID3D12Resource* backBuffer = g_p.backBuffers[i].Get();
     D3D12_RESOURCE_BARRIER b{};
@@ -559,7 +673,57 @@ bool PresenterRecordCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* src, I
     return true;
 }
 
+// The renderer's Present on a thread of its own (PresenterPresentAsync, from FM2): the call is 0.15-0.2 ms a
+// frame (4-5% of FM2's command processor). One at a time; everything that touches the swap chain or its back
+// buffers waits for it first (WaitAsyncPresent), so the next frame never records into a buffer that is still
+// waiting to be shown.
+static std::mutex g_asyncPresentMutex;
+static std::condition_variable g_asyncPresentCv;
+static bool g_asyncPresentPending = false;
+static void PresentNow();
+
+static void WaitAsyncPresent()
+{
+    std::unique_lock lock(g_asyncPresentMutex);
+    g_asyncPresentCv.wait(lock, [] { return !g_asyncPresentPending; });
+}
+
+void PresenterPresentAsync()
+{
+    // REGPU_SYNC_PRESENT=1 (live): inline, as before.
+    static LiveSwitch sync("REGPU_SYNC_PRESENT");
+    if (sync)
+        return PresenterPresent();
+    static std::thread worker([] {
+        SetThreadDescription(GetCurrentThread(), L"Present");
+        for (;;)
+        {
+            {
+                std::unique_lock lock(g_asyncPresentMutex);
+                g_asyncPresentCv.wait(lock, [] { return g_asyncPresentPending; });
+            }
+            PresentNow();
+            {
+                std::lock_guard lock(g_asyncPresentMutex);
+                g_asyncPresentPending = false;
+            }
+            g_asyncPresentCv.notify_all();
+        }
+    });
+    std::unique_lock lock(g_asyncPresentMutex);
+    g_asyncPresentCv.wait(lock, [] { return !g_asyncPresentPending; });
+    g_asyncPresentPending = true;
+    lock.unlock();
+    g_asyncPresentCv.notify_all();
+}
+
 void PresenterPresent()
+{
+    WaitAsyncPresent();
+    PresentNow();
+}
+
+static void PresentNow()
 {
     // Vsync: wait for the display's refresh; off: present at once (tearing allowed).
     if (g_p.ready)
