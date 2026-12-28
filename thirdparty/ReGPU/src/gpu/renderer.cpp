@@ -492,6 +492,7 @@ struct ResolvedTexture
     mutable uint64_t rightRead = 0; // the frame a draw last read the right eye's copy
     uint64_t rightFrame = 0;        // the frame it was last made
     vr::Eye eyes[2]{};              // the eyes it was drawn from
+    uint32_t worldDraws = 0;        // the frame's 3D draws before it (a menu's scene has many, a video's picture next to none)
     // Guest memory under the image when it was resolved (our resolves don't write it): if the title
     // later puts something else there (a CPU-made texture), the resolve is stale (see ResolvedFor).
     uint64_t memHash = 0, memChecked = 0;
@@ -953,6 +954,12 @@ const char* g_waitWhat = "?";
 thread_local bool g_drawSamplesResolve = false;
 // VR: an earlier frame's whole view that this draw puts on the screen (the picture held while a race loads): see DrawImpl's vhud.
 thread_local const ResolvedTexture* g_drawFrozenView = nullptr;
+// A held picture with at least this many 3D draws in its frame is a view of a scene (PGR4: 1254 while a race loads). A video's is kept
+// between its frames too, but has 1: taken as a view on every headset frame without a new one, it jumped between the box and the whole view.
+constexpr uint32_t kVrSceneDraws = 50;
+// VR: this draw samples a screen-sized picture with no scene in it (a video's).
+thread_local bool g_drawFlatPicture = false;
+std::atomic<uint32_t> g_vrWorldDraws{ 0 }; // VR: this frame's 3D draws on the main surface
 // REGPU_PERF: GPU time per frame from timestamps at the start and end of each frame's list.
 ComPtr<ID3D12QueryHeap> g_timestamps;
 
@@ -3334,6 +3341,7 @@ void BeginFrameIfNeeded()
             BeginTemporalFrame();
     }
     vr::SnapshotViews();
+    g_vrWorldDraws.store(0, std::memory_order_relaxed);
     if (perf)
         ThreadStatesStart();
     PassMark("frame start %u%u", 0, 0);
@@ -7228,6 +7236,7 @@ void EnsureResolved(ResolvedTexture& dest, uint32_t width, uint32_t height, uint
         std::swap(a.rightRead, b.rightRead);
         std::swap(a.rightFrame, b.rightFrame);
         std::swap(a.eyes, b.eyes);
+        std::swap(a.worldDraws, b.worldDraws);
         std::swap(a.stereo, b.stereo);
     };
     if (!dest.resource || dest.width != width || dest.height != height || dest.hostWidth != hostWidth || dest.hostHeight != hostHeight ||
@@ -7332,6 +7341,7 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     if (stereo)
         for (int i = 0; i < 2; i++)
             dest.eyes[i] = vr::CurrentViews().eye[i];
+    dest.worldDraws = g_vrWorldDraws.load(std::memory_order_relaxed);
     if (RendererTracing())
         Log("resolve: -> %08X %ux%u as %ux%u host (scale %.3f x %.3f, texture %ux%u)", base, width, height, hostWidth, hostHeight, ScaleX(), ScaleY(),
             dest.hostWidth, dest.hostHeight);
@@ -11661,13 +11671,9 @@ bool VrIsHudDraw(uint64_t vs)
     return std::find(screen.begin(), screen.end(), vs) == screen.end();
 }
 
-// A plain fade: one quad of PGR4's 2D shader (position at 0, 44 bytes a vertex) over the whole 640x480 and its wide sides, with a
-// tiny texture. It covers each eye's whole view; in the HUD's box it was a visible rectangle over the loading picture.
-bool VrFullScreenFade(uint32_t vertexFetch)
+// One quad of PGR4's 2D shader (position at 0, 44 bytes a vertex) over the whole 640x480 and its wide sides.
+bool VrFullScreenQuad(uint32_t vertexFetch)
 {
-    const uint32_t size = gpureg::Get(gpureg::FetchConstants + 2);
-    if ((size & 0x1FFF) >= 64 || ((size >> 13) & 0x1FFF) >= 64)
-        return false;
     const uint32_t d0 = gpureg::Get(gpureg::FetchConstants + vertexFetch * 2), d1 = gpureg::Get(gpureg::FetchConstants + vertexFetch * 2 + 1);
     if (((d1 >> 2) & 0xFFFFFF) != 44)
         return false;
@@ -11687,6 +11693,14 @@ bool VrFullScreenFade(uint32_t vertexFetch)
     return corner[0] && corner[1] && corner[2] && corner[3];
 }
 
+// A plain fade: a full-screen quad with a tiny texture. It covers each eye's whole view; in the HUD's box it was a visible
+// rectangle over the loading picture.
+bool VrFullScreenFade(uint32_t vertexFetch)
+{
+    const uint32_t size = gpureg::Get(gpureg::FetchConstants + 2);
+    return (size & 0x1FFF) < 64 && ((size >> 13) & 0x1FFF) < 64 && VrFullScreenQuad(vertexFetch);
+}
+
 void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
 {
     Section(0);
@@ -11694,6 +11708,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         return;
     g_drawSamplesResolve = false;
     g_drawFrozenView = nullptr;
+    g_drawFlatPicture = false;
     LiveSwitch &noRender = g_sw_REGPU_NO_RENDER;
     if (noRender)
         return;
@@ -12612,6 +12627,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         const ResolvedTexture* resolvedPtr = ResolvedFor(fetch);
         if (resolvedPtr && resolvedPtr->stereo && resolvedPtr->frame != g_r.frame && resolvedPtr->width >= kWidth && resolvedPtr->height >= kHeight && fetch.Width() >= kWidth)
             g_drawFrozenView = resolvedPtr;
+        if (resolvedPtr && resolvedPtr->stereo && resolvedPtr->width >= kWidth && resolvedPtr->height >= kHeight && fetch.Width() >= kWidth && resolvedPtr->worldDraws < kVrSceneDraws)
+            g_drawFlatPicture = true;
         const bool onGpu = (!noGpuSwizzle && fetch.Type() == 2 && resolvedPtr != nullptr) || native;
         // Our resolved textures keep red and blue in place; when the title
         // resolved with the swap bit, its fetch swizzle expects them exchanged.
@@ -12845,6 +12862,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         if (vrHud && hudShader && (initiator & 0x3F) == 13 && (ps.info.usedTextureSlots & 1) && vs.info.vertexFetchConstants.size() == 1 &&
             VrFullScreenFade(*vs.info.vertexFetchConstants.begin()))
             vrHud = false;
+        if (vrHud && !hudShader && !screenRect)
+            g_vrWorldDraws.fetch_add(1, std::memory_order_relaxed);
         const CompiledShader& vsSource = vs.hlslSource ? *vs.hlslSource : vs;
         if (vsSource.readsCarView < 0)
         {
@@ -12858,7 +12877,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         // HUD's box it was squashed, and its car stood in two places for the two eyes. It goes back over the view it was
         // drawn from, and stays there as the head turns. REGPU_VR_NO_FROZEN_VIEW=1: in the box.
         static LiveSwitch noFrozenView("REGPU_VR_NO_FROZEN_VIEW");
-        if (vrHud && hudShader && g_drawFrozenView && !noFrozenView)
+        if (vrHud && hudShader && g_drawFrozenView && g_drawFrozenView->worldDraws >= kVrSceneDraws && !noFrozenView)
             for (int i = 0; i < 2; i++)
                 vr::FrozenViewMatrix(vr::CurrentViews().eye[i], g_drawFrozenView->eyes[i && g_drawFrozenView->rightFrame == g_drawFrozenView->frame ? 1 : 0], vc->vhud[i]);
         if (frameSurface || !hudShader)
@@ -12980,6 +12999,19 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             VrLensMaskStamp();
             TraceSkip("VR: a real clear", initiator);
             return;
+        }
+    }
+    // VR: a video covers the whole flat screen, so the backdrop the title still draws under it (PGR4's is plain red) never showed.
+    // Around the HUD's box it does: black instead. REGPU_VR_VIDEO_BACKDROP=1: as the title draws it.
+    if (vrHud && g_drawFlatPicture && VrIsHudShader(C().vsHash) && (initiator & 0x3F) == 13 && (gpureg::Get(RB_BLENDCONTROL0) & 0xFFFF) == 0x0001 &&
+        vs.info.vertexFetchConstants.size() == 1 && VrFullScreenQuad(*vs.info.vertexFetchConstants.begin()))
+    {
+        static LiveSwitch keepBackdrop("REGPU_VR_VIDEO_BACKDROP");
+        if (!keepBackdrop)
+        {
+            const float black[4] = { 0, 0, 0, 1 };
+            TransitionColor(D3D12_RESOURCE_STATE_RENDER_TARGET);
+            C().list->ClearRenderTargetView(C().rtv, black, 0, nullptr);
         }
     }
     if (LiveSwitch &traceWidened = g_sw_REGPU_TRACE_TILE_WIDEN; traceWidened && TileMerge::t_widened)
