@@ -66,6 +66,10 @@ bool TextureMipLevel(const TextureFetch& base, uint32_t level, TextureFetch& out
 // blocks); 0 for a format this does not know.
 size_t TextureSourceSize(const TextureFetch& fetch);
 
+// The bytes from the texture's address to the end of the last block of its base level (Xenia's
+// level_data_extent_bytes): what identifies a 2D texture in a pack (hd_textures.h). 0: no such texture.
+size_t TextureBaseExtent(const TextureFetch& fetch);
+
 // The byte offset of texel (x, y) in a tiled surface of pitchBlocks (a multiple of 32) texels per row.
 uint32_t TextureTiledOffset(uint32_t x, uint32_t y, uint32_t pitchBlocks, uint32_t log2Bytes);
 

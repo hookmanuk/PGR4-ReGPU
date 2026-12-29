@@ -148,3 +148,60 @@ void RcasMain(uint3 lid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     p.x -= 8u;
     RcasPixel(p);
 }
+
+// FXAA (after Timothy Lottes' FXAA 3.11 quality method): find an edge's direction and its ends along the pixel row or column,
+// and shift the sample across the edge by how close the nearer end is. The scene is high range (rcasCon.x 1): edges are
+// judged, and the two pixels mixed, on a tone-mapped copy, or one bright lamp would swallow its neighbours.
+float3 FxTone(float3 c) { c = max(c, 0.0); return rcasCon.x != 0u ? c / (1.0 + max(c.r, max(c.g, c.b))) : c; }
+float3 FxUntone(float3 c) { return rcasCon.x != 0u ? c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-4) : c; }
+float4 FxLoad(int2 p) { const float4 c = src.Load(int3(clamp(p, int2(0, 0), int2(outSize.xy) - 1), 0)); return float4(FxTone(c.rgb), c.a); }
+float FxLuma(int2 p) { return sqrt(dot(FxLoad(p).rgb, float3(0.299, 0.587, 0.114))); }
+
+[numthreads(8, 8, 1)]
+void FxaaMain(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= outSize.xy))
+        return;
+    const int2 p = int2(id.xy);
+    const float m = FxLuma(p), n = FxLuma(p + int2(0, -1)), s = FxLuma(p + int2(0, 1)), w = FxLuma(p + int2(-1, 0)), e = FxLuma(p + int2(1, 0));
+    const float high = max(m, max(max(n, s), max(w, e))), low = min(m, min(min(n, s), min(w, e))), range = high - low;
+    if (range < max(0.03, high * 0.125))
+    {
+        dst[p] = src.Load(int3(p, 0));
+        return;
+    }
+    const float nw = FxLuma(p + int2(-1, -1)), ne = FxLuma(p + int2(1, -1)), sw = FxLuma(p + int2(-1, 1)), se = FxLuma(p + int2(1, 1));
+    const float across = abs(nw + ne - 2.0 * n) + 2.0 * abs(w + e - 2.0 * m) + abs(sw + se - 2.0 * s);
+    const float down = abs(nw + sw - 2.0 * w) + 2.0 * abs(n + s - 2.0 * m) + abs(ne + se - 2.0 * e);
+    const bool horizontal = down >= across; // the edge runs along the row
+    const float before = horizontal ? n : w, after = horizontal ? s : e;
+    const bool first = abs(before - m) >= abs(after - m);
+    const int2 toward = (horizontal ? int2(0, 1) : int2(1, 0)) * (first ? -1 : 1), along = horizontal ? int2(1, 0) : int2(0, 1);
+    const float other = first ? before : after, middle = 0.5 * (m + other), limit = 0.25 * max(abs(before - m), abs(after - m));
+    // Walk both ways until the average of the two sides leaves the edge's.
+    static const int kSteps[10] = { 1, 2, 3, 4, 5, 7, 9, 12, 16, 22 };
+    float ends[2] = { 22.0, 22.0 }, endLuma[2] = { 0.0, 0.0 };
+    [unroll] for (int d = 0; d < 2; d++)
+    {
+        [loop] for (int k = 0; k < 10; k++)
+        {
+            const int2 q = p + along * (d == 0 ? -kSteps[k] : kSteps[k]);
+            endLuma[d] = 0.5 * (FxLuma(q) + FxLuma(q + toward)) - middle;
+            if (abs(endLuma[d]) >= limit)
+            {
+                ends[d] = float(kSteps[k]);
+                break;
+            }
+        }
+    }
+    const bool nearFirst = ends[0] < ends[1];
+    const float nearest = min(ends[0], ends[1]), endValue = nearFirst ? endLuma[0] : endLuma[1];
+    // Only the side of the edge that the nearer end's step belongs to moves.
+    float shift = (endValue < 0.0) != (m - middle < 0.0) ? 0.5 - nearest / (ends[0] + ends[1]) : 0.0;
+    // Single pixels and thin lines: by how far the pixel stands out of its neighbourhood.
+    const float average = (2.0 * (n + s + w + e) + nw + ne + sw + se) / 12.0;
+    const float sub = smoothstep(0.0, 1.0, saturate(abs(average - m) / range));
+    shift = max(shift, sub * sub * 0.75 * 0.5);
+    const float4 here = FxLoad(p), there = FxLoad(p + toward);
+    dst[p] = float4(FxUntone(lerp(here.rgb, there.rgb, shift)), here.a);
+}

@@ -42,6 +42,7 @@
 #include "gpu/hlsl.h"
 #include "gpu/dlss.h"
 #include "gpu/fsr3.h"
+#include "gpu/hd_textures.h"
 #include "gpu/recorded_list.h"
 #include "gpu/thread_states.h"
 #include "gpu/thread_priority.h"
@@ -469,6 +470,9 @@ struct CachedTexture
     uint32_t width = 0, height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM; // cubes: matches their faces
     bool native = false; // block-compressed on the GPU: the shader applies the fetch swizzle
+    hd::Entry* sharper = nullptr; // the pack's version of this content (hd_textures.h), looked up for hdContent
+    uint64_t hdContent = 0;
+    bool hdLooked = false;
 };
 
 // A resolve destination backed by a host texture: fetches of this guest
@@ -773,12 +777,31 @@ D3D12_GPU_DESCRIPTOR_HANDLE SamplerTable()
 
 std::atomic<uint64_t> g_outputRequest{ 0 }; // regpu::SetOutputSize: width << 32 | height, 0 none (ApplyOutputSize)
 std::atomic<uint32_t> g_msaaRequest{ 0 };   // regpu::SetMsaa: samples, 0 none (ApplyMsaa)
+// FXAA (FxaaScene). A scene can be resolved whole more than once: PGR4 copies the world out and back, then draws glass, smoke
+// and glows over it and resolves it again. It is done at the last of them, known from last frame's count.
+struct Fxaa
+{
+    std::atomic<bool> on{ false }; // regpu::SetFxaa
+    ComPtr<ID3D12PipelineState> pipeline;
+    ComPtr<ID3D12Resource> out[2]; // the result, copied back into the scene image; by eye
+    uint32_t base = ~0u;           // this frame's scene image
+    uint32_t resolves = 0, resolvesLast = 0;
+    uint32_t frontBuffer = ~0u; // last frame's: a frame drawn straight into it (menus) has no scene of its own
+} g_fxaa;
 std::atomic<uint32_t> g_pipelineGen{ 0 };   // bumped when every pipeline is replaced (ApplyMsaa): GetPipeline's caches start over
 }
 
 void regpu::SetMsaa(uint32_t samples)
 {
     g_msaaRequest.store(samples ? samples : 1, std::memory_order_relaxed);
+}
+
+void regpu::SetFxaa(bool on) { g_fxaa.on.store(on, std::memory_order_relaxed); }
+bool regpu::ToggleFxaa()
+{
+    const bool on = !g_fxaa.on.load(std::memory_order_relaxed);
+    SetFxaa(on);
+    return on;
 }
 
 void regpu::SetAnisotropy(int maxAnisotropy)
@@ -2069,6 +2092,9 @@ bool AnisoFromFetch()
 void Init()
 {
     g_r.device = RenderDevice();
+    regpu::SetHdTextures(regpu::GetConfig().hdTextures);
+    regpu::SetFxaa(regpu::GetConfig().fxaa);
+    hd::Start(g_r.device, regpu::GetConfig().hdPack);
     g_r.queue = RenderQueue();
     // REGPU_D3D12_STACKS=1 (with REGPU_D3D12_DEBUG): each debug-layer error is logged when it
     // happens, with the stack of the call that made it (the first 3 of each kind).
@@ -2706,6 +2732,15 @@ void EvictTextures()
 {
     if (g_r.frame % 64 != 0)
         return;
+    {
+        std::lock_guard textureLock(g_textureMutex);
+        hd::Trim(g_r.frame, Frame().garbage);
+    }
+    if (static uint64_t lastHd = 0; g_r.frame >= lastHd + 1800)
+    {
+        lastHd = g_r.frame;
+        hd::LogState();
+    }
     static LiveSwitch noEvict("REGPU_NO_TEXTURE_EVICT");
     if (noEvict)
         return;
@@ -3332,6 +3367,9 @@ void BeginFrameIfNeeded()
         const float scale = st.SceneScale();
         g_upscale.switchedThisFrame = false;
         g_upscale.fullResolveBase = ~0u;
+        g_fxaa.base = ~0u;
+        g_fxaa.resolvesLast = g_fxaa.resolves;
+        g_fxaa.resolves = 0;
         static LiveSwitch anyFrame("REGPU_TEMPORAL_ANY_FRAME");
         g_scenePhase = st.upscaler != Settings::Upscaler::Off && (temporalUpscaler || scale < 1.0f) && g_r.frame >= g_upscale.retryFrame &&
             (!temporalUpscaler || ((g_upscale.sceneOk || anyFrame) && TemporalInit()));
@@ -6377,9 +6415,35 @@ ID3D12Resource* GetTexture(const TextureFetch& fetch, DXGI_FORMAT& format, bool&
     return r;
 }
 
+ID3D12Resource* GetGameTexture(const TextureFetch& fetch, DXGI_FORMAT& format, bool& native, CachedTexture*& entry);
 ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format, bool& native)
 {
     TextureScope textureScope;
+    CachedTexture* entry = nullptr;
+    ID3D12Resource* own = GetGameTexture(fetch, format, native, entry);
+    if (!own || !entry || !hd::On())
+        return own;
+    // Not found: once more a second or two later. A texture first drawn while the title was still loading it can end up with
+    // other bytes than those the content check samples (spread over 64 frames: a whole city is loaded at once).
+    const bool again = !entry->sharper && entry->unchanged == 60 + ((fetch.Address() >> 12) & 63);
+    if (!entry->hdLooked || entry->hdContent != entry->contentHash || again)
+    {
+        entry->sharper = hd::Find(fetch);
+        entry->hdContent = entry->contentHash;
+        entry->hdLooked = true;
+    }
+    if (entry->sharper)
+        if (ID3D12Resource* sharper = hd::Use(*entry->sharper, g_r.frame, format))
+        {
+            native = true; // stored as the title stores it: the shader swizzles
+            return sharper;
+        }
+    return own;
+}
+
+// The title's own version (or a resolve: no entry then).
+ID3D12Resource* GetGameTexture(const TextureFetch& fetch, DXGI_FORMAT& format, bool& native, CachedTexture*& entry)
+{
     native = false;
     format = DXGI_FORMAT_R8G8B8A8_UNORM;
     if (const ResolvedTexture* resolvedTexture = ResolvedFor(fetch))
@@ -6409,6 +6473,7 @@ ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format,
     }
     const uint32_t w = fetch.Width(), h = fetch.Height();
     auto& cached = g_r.textures[TextureKey(fetch.Address(), fetch.Format(), w, h)];
+    entry = &cached;
     LiveSwitch &dumpAll = g_sw_REGPU_DUMP_TEXTURES;
     const bool forceDecode = dumpAll && RendererTracing();
     if (cached.resource && cached.checkedFrame == g_r.frame && !forceDecode)
@@ -7880,9 +7945,103 @@ bool InitUpscale()
     pd.CS = { kViewMain, sizeof(kViewMain) };
     if (FAILED(g_r.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_upscale.view))))
         return false;
+    pd.CS = { kFxaaMain, sizeof(kFxaaMain) };
+    if (FAILED(g_r.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_fxaa.pipeline))))
+        Log("fxaa: no pipeline: off");
     g_upscale.ready = true;
     Log("upscale: FSR 1 ready (scene at %.0f%% of %ux%u)", GetSettings().SceneScale() * 100.0f, OutputWidth(), OutputHeight());
     return true;
+}
+
+void Barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+{
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = r;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = from;
+    b.Transition.StateAfter = to;
+    C().list->ResourceBarrier(1, &b);
+}
+constexpr D3D12_RESOURCE_STATES kShaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+// A texture like `like` that compute can write, at rest in kShaderRead (`out` is kept while it fits).
+bool EnsureScratch(ComPtr<ID3D12Resource>& out, ID3D12Resource* like)
+{
+    const D3D12_RESOURCE_DESC want = like->GetDesc();
+    if (out)
+    {
+        const D3D12_RESOURCE_DESC have = out->GetDesc();
+        if (have.Width == want.Width && have.Height == want.Height && have.Format == want.Format)
+            return true;
+        Frame().garbage.push_back(std::move(out));
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC td = want;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return SUCCEEDED(g_r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, kShaderRead, nullptr, IID_PPV_ARGS(&out)));
+}
+
+// The scene image at `base` has a right eye made this frame.
+bool SceneHasRight(const ResolvedTexture& r) { return vr::Enabled() && r.stereo && r.right && r.rightFrame == g_r.frame; }
+
+// FXAA (regpu::SetFxaa) on the finished scene, before post-processing and the HUD: in place, each eye.
+void FxaaScene(uint32_t base)
+{
+    auto it = g_r.resolved.find(base);
+    if (it == g_r.resolved.end() || !it->second.resource || !InitUpscale() || !g_fxaa.pipeline)
+        return;
+    ResolvedTexture& dest = it->second;
+    if (dest.format != DXGI_FORMAT_R16G16B16A16_FLOAT && dest.format != DXGI_FORMAT_R8G8B8A8_UNORM)
+        return;
+    if (dest.stereo)
+        dest.rightRead = g_r.frame;
+    const UINT eyes = SceneHasRight(dest) ? 2 : 1;
+    FrameResources& f = Frame();
+    if (f.descriptorsUsed + 2 * eyes > kDescriptorsPerFrame)
+        return;
+    for (UINT eye = 0; eye < eyes; eye++)
+    {
+        ID3D12Resource* const image = eye ? dest.right.Get() : dest.resource.Get();
+        ComPtr<ID3D12Resource>& out = g_fxaa.out[eye];
+        if (!EnsureScratch(out, image))
+            return;
+        const UINT slots = f.descriptorBase + f.descriptorsUsed;
+        f.descriptorsUsed += 2;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = dest.format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        g_r.device->CreateShaderResourceView(image, &srv, Cpu(g_r.srvHeap.Get(), slots, g_r.srvStride));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = dest.format;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        g_r.device->CreateUnorderedAccessView(out.Get(), nullptr, &uav, Cpu(g_r.srvHeap.Get(), slots + 1, g_r.srvStride));
+        uint32_t c[24] = {};
+        c[16] = dest.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1u : 0u; // rcasCon.x: high range, edges judged on a tone-mapped copy
+        c[20] = dest.hostWidth;
+        c[21] = dest.hostHeight;
+        Barrier(out.Get(), kShaderRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        C().list->SetComputeRootSignature(g_upscale.root.Get());
+        C().list->SetComputeRoot32BitConstants(0, 24, c, 0);
+        C().list->SetPipelineState(g_fxaa.pipeline.Get());
+        C().list->SetComputeRootDescriptorTable(1, Gpu(g_r.srvHeap.Get(), slots, g_r.srvStride));
+        C().list->SetComputeRootDescriptorTable(2, Gpu(g_r.srvHeap.Get(), slots + 1, g_r.srvStride));
+        C().list->Dispatch((c[20] + 7) / 8, (c[21] + 7) / 8, 1);
+        Barrier(out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(image, kShaderRead, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.pResource = image;
+        from.pResource = out.Get();
+        to.Type = from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        C().list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        Barrier(image, D3D12_RESOURCE_STATE_COPY_DEST, kShaderRead);
+        Barrier(out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kShaderRead);
+    }
+    LOG_ONCE("fxaa: on the scene, %ux%u, %u eye(s), before the HUD", dest.hostWidth, dest.hostHeight, eyes);
+    g_drawState.Invalidate();
 }
 
 // ---- Display gamma ---------------------------------------------------------------------
@@ -8590,6 +8749,17 @@ void Resolve()
             if (g_temporal)
                 g_tstat.sceneDone++;
             UpscaleScene(base);
+        }
+        // FXAA at the scene's last whole resolve (see Fxaa). Not before the frame has drawn something: PGR4's menus first clear
+        // two full-screen panel images. (Draws in pieces are all in before a resolve.)
+        if (!depth && width >= kWidth && rect.left == 0 && rect.right >= LONG(kWidth) && rect.bottom >= LONG(kHeight))
+        {
+            if (g_fxaa.base == ~0u && g_r.drawsThisFrame.load(std::memory_order_relaxed) >= kVrSceneDraws)
+                g_fxaa.base = base;
+            static LiveSwitch noFxaa("REGPU_NO_FXAA"); // A/B
+            if (g_fxaa.base == base && ++g_fxaa.resolves == std::max(1u, g_fxaa.resolvesLast) && g_fxaa.on.load(std::memory_order_relaxed) && !noFxaa &&
+                base != g_fxaa.frontBuffer)
+                FxaaScene(base);
         }
         g_r.resolved[base].swapped = swapRB;
         g_r.resolved[base].guestFormat = depth ? 0u : destFormat;
@@ -14159,6 +14329,7 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     PrecompileAll();
     WarmupStep();
     BeginFrameIfNeeded();
+    g_fxaa.frontBuffer = frontBuffer;
     // Temporal upscalers: whether this frame had a 3D scene of its own (see Upscale::sceneOk).
     if (TemporalUpscalerChosen(GetSettings()))
     {

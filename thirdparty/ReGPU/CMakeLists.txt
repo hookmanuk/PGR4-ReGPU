@@ -56,7 +56,7 @@ if(NOT REGPU_DLSS)
     list(REMOVE_ITEM REGPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/dlss.cpp")
 endif()
 
-# The FSR1, depth copy, gamma and enhance compute shaders, compiled into a header at build time.
+# The FSR1, depth copy, gamma, enhance and FXAA compute shaders, compiled into a header at build time.
 set(REGPU_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${REGPU_GENERATED}")
 if(REGPU_FSR1_CS)
@@ -66,7 +66,7 @@ if(REGPU_FSR1_CS)
 else()
 add_custom_command(OUTPUT "${REGPU_GENERATED}/fsr1_cs.h"
     COMMAND py -3 -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_hlsl.py" "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/fsr1.hlsl" "${REGPU_GENERATED}/fsr1_cs.h"
-            EasuMain,RcasMain,DepthCopyMain,GammaMain,EnhanceMain,ViewMain "${REGPU_FFX}/api/internal/gpu" "${REGPU_FFX}/upscalers/fsr3/include/gpu/fsr1"
+            EasuMain,RcasMain,DepthCopyMain,GammaMain,EnhanceMain,ViewMain,FxaaMain "${REGPU_FFX}/api/internal/gpu" "${REGPU_FFX}/upscalers/fsr3/include/gpu/fsr1"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/fsr1.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_hlsl.py")
 endif()
 list(APPEND REGPU_SOURCES "${REGPU_GENERATED}/fsr1_cs.h")
@@ -78,6 +78,12 @@ target_include_directories(regpu PRIVATE src "${REGPU_GENERATED}" thirdparty/ope
 target_compile_definitions(regpu PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 target_compile_options(regpu PRIVATE -msse4.1 -fno-strict-aliasing -gline-tables-only)
 target_link_libraries(regpu PUBLIC d3d12 dxgi ws2_32 winmm synchronization onecore)
+# xxHash (header only), for the replacement textures' content hash (src/gpu/hd_textures.cpp).
+if(REGPU_GUEST_ABI STREQUAL "xenonrecomp")
+    target_include_directories(regpu PRIVATE "${REGPU_XENONRECOMP}/thirdparty/xxHash")
+else()
+    target_include_directories(regpu PRIVATE "${REGPU_REXGLUE_DIR}/thirdparty/xxHash")
+endif()
 if(REGPU_FSR3)
     target_compile_definitions(regpu PRIVATE REGPU_FSR3=1)
     target_include_directories(regpu PRIVATE "${REGPU_FFX}/api/include" "${REGPU_FFX}/upscalers/include")

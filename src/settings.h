@@ -46,6 +46,9 @@ struct Settings
     Upscaler upscaler = Upscaler::Off;
     uint32_t quality = 1;   // 0 native (anti-aliasing only), 1 quality, 2 balanced, 3 performance, 4 ultra performance
     float sharpness = 0.5f; // 0-1
+    bool fxaa = false; // FXAA on the scene, before the HUD, with or without MSAA
+    bool hdTextures = true; // the replacement textures of textures_hd.pak (beside pgr4.exe or in the user folder), when it is there
+    bool countdownPan = false; // the view swinging sideways in the driver's seat on 3 of the countdown (hooks/lua.cpp); off: a shot of the car's front instead
     // The scene's resolution as a fraction of the output (1 when upscaling is off).
     float SceneScale() const;
 

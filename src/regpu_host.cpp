@@ -20,6 +20,7 @@
 void LogAllHostThreadStacks(const char* why); // hang.cpp
 std::string CurrentHostStack(int maxFrames);  // crash.cpp
 void SpikeDump(double ms);                    // kernel/thread.cpp
+bool KeyBound(int vk);                        // kernel/imports_xam.cpp
 
 namespace
 {
@@ -28,6 +29,42 @@ namespace
 // holds up a frame.
 constexpr const wchar_t* kTitle = L"Project Gotham Racing 4 - ReGPU";
 std::atomic<uint64_t> g_swaps{ 0 };
+
+// T: the HD textures off and on; F: FXAA; to compare them. For this run only: the settings aren't changed, so they are back
+// at the next start. A high tone says on, a low one off (the difference can be hard to see, and in a headset nothing else
+// tells). On a monitor only with the game in front; in a headset its window often hasn't the focus (as F8).
+bool ComparePressed(int key, bool taken, bool& wasDown)
+{
+    const auto held = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+    const bool down = !taken && held(key);
+    const bool pressed = down && !wasDown;
+    wasDown = down;
+    if (!pressed || held(VK_CONTROL) || held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN))
+        return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId() || regpu::VrActive();
+}
+
+void CompareKeys()
+{
+    static const bool tTaken = KeyBound('T'), fTaken = KeyBound('F');
+    static bool tDown = false, fDown = false;
+    const auto tone = [](bool on) { std::thread([on] { Beep(on ? 1200 : 500, 120); }).detach(); }; // (Beep waits for its tone)
+    if (ComparePressed('T', tTaken, tDown))
+    {
+        const int on = regpu::ToggleHdTextures();
+        Log("T: HD textures %s", on < 0 ? "not there (no textures_hd.pak)" : on ? "on" : "off");
+        if (on >= 0)
+            tone(on != 0);
+    }
+    if (ComparePressed('F', fTaken, fDown))
+    {
+        const bool on = regpu::ToggleFxaa();
+        Log("F: FXAA %s", on ? "on" : "off");
+        tone(on);
+    }
+}
 
 BOOL CALLBACK FindOurWindow(HWND w, LPARAM out)
 {
@@ -81,6 +118,7 @@ void GpuStart()
     c.maxFps = s.maxFps;
     c.enhance = s.enhance;
     c.msaa = s.msaa;
+    c.fxaa = s.fxaa;
     c.lowPerformance = s.lowPerformance;
     // VR: ReGPU's layer reads these at Start.
     // (The final composite and the bloom chain's vertex shader: a screen filter on each eye, not a HUD element.)
@@ -178,6 +216,13 @@ void GpuStart()
     c.quality = s.quality;
     c.sharpness = s.sharpness;
     c.userDir = UserDir();
+    // Sharper textures (the pack made for PGR4 2026, a download of its own): beside pgr4.exe, else in the user folder.
+    c.hdTextures = s.hdTextures;
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    for (const std::filesystem::path& folder : { std::filesystem::path(exe).parent_path(), std::filesystem::path(UserDir()) })
+        if (std::error_code ec; c.hdPack.empty() && std::filesystem::exists(folder / "textures_hd.pak", ec))
+            c.hdPack = folder / "textures_hd.pak";
     c.windowTitle = kTitle;
     // About 5,000 draws a frame in menus: 64 MB overflowed and dropped the scene's full-screen copy.
     c.uploadRingMB = 256;
@@ -206,6 +251,7 @@ void GpuStart()
             Log("vr: F8: recentre");
         }
         f8Down = f8;
+        CompareKeys();
     };
     std::thread(TitleLoop).detach();
     // The first boot: every shader in the executable, then the shipped pipeline list, behind PGR4's own screen.

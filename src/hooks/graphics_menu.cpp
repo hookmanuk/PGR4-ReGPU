@@ -135,38 +135,49 @@ std::string GraphicsMenuPatch()
     std::string lua = "local RES = {" + res + "}\nlocal AA = {" + aa + "}\nlocal MODE = {" + mode + "}\n";
     lua += "local RES_NOW, AA_NOW, MODE_NOW = " + std::to_string(resNow) + ", " + std::to_string(aaNow) + ", " + (s.fullscreen ? "1" : "0") + "\n";
     lua += "local AF = {" + af + "}\nlocal FPS = {" + fps + "}\nlocal AF_NOW, FPS_NOW = " + std::to_string(afNow) + ", " + std::to_string(fpsNow) + "\n";
+    lua += "local FX_NOW, T_FX = " + std::string(s.fxaa ? "1" : "0") + ", " + std::to_string(Text("FXAA")) + "\n";
+    lua += "local HD = {" + std::to_string(Text("OFF")) + "," + std::to_string(Text("ON")) + "}\nlocal HD_NOW, T_HD = " + (s.hdTextures ? "1" : "0") + ", " + std::to_string(Text("HD TEXTURES")) + "\n";
     lua += "local T_AF, T_FPS = " + std::to_string(Text("ANISOTROPIC FILTERING")) + ", " + std::to_string(Text("FRAME RATE CAP")) + "\n";
     lua += "local T_RES, T_AA, T_MODE = " + std::to_string(Text("RESOLUTION")) + ", " + std::to_string(Text("ANTI-ALIASING")) + ", " +
         std::to_string(Text("DISPLAY MODE")) + "\n";
     lua += R"lua(
-GUI = { finished = false, optionChosen = 0, maxOption = 4 }
+GUI = { finished = false, optionChosen = 0, maxOption = 6 }
 function Init()
     SetupFadePanel()
     SetupTitle(UIText.IDS_GRAPHICS)
     SetupScreenTimers()
     SetupSlideMenuInfo()
     SetupInfoText(UIText.IDS_CANCEL_B_SAVE_A, 1, false)
-    local frame = GetDefaultFrame(113.33333333333334, UIGlobals.screen.safe_top + 40, 453.3333333333333, UIGlobals.screen.safe_bottom - 110)
+    local frame = GetDefaultFrame(113.33333333333334, UIGlobals.screen.safe_top + 28, 453.3333333333333, UIGlobals.screen.safe_bottom - 74)
     frame.panel = 1
     UIButtons.AddButton(frame)
     SetupFrameTitle(frame, UIText.IDS_GRAPHICS)
+    local ROW = 41 -- (UIGlobals.options_cr is wider: five rows filled the panel, and there are seven)
     local y = frame.y + UIGlobals.frame_mainbox_offset_y + 12
     GUI.lower_clip = frame.height - y + 16
     SetClipToFrame(GUIBank.variable_spinner, frame)
     GUI.res_ID = SetupVariableSpinner(T_RES, y, 320, 174, 1)
     for i = #RES, 1, -1 do UIButtons.AddItem(GUI.res_ID, i - 1, RES[i], false) end
-    y = y + UIGlobals.options_cr
+    y = y + ROW
     GUI.aa_ID = SetupVariableSpinner(T_AA, y, 320, 174, 1)
     for i = #AA, 1, -1 do UIButtons.AddItem(GUI.aa_ID, i - 1, AA[i], false) end
-    y = y + UIGlobals.options_cr
+    y = y + ROW
+    GUI.fx_ID = SetupVariableSpinner(T_FX, y, 320, 174, 1)
+    for i = #HD, 1, -1 do UIButtons.AddItem(GUI.fx_ID, i - 1, HD[i], false) end
+    y = y + ROW
     GUI.mode_ID = SetupVariableSpinner(T_MODE, y, 320, 174, 1)
     for i = #MODE, 1, -1 do UIButtons.AddItem(GUI.mode_ID, i - 1, MODE[i], false) end
-    y = y + UIGlobals.options_cr
+    y = y + ROW
     GUI.af_ID = SetupVariableSpinner(T_AF, y, 320, 174, 1)
     for i = #AF, 1, -1 do UIButtons.AddItem(GUI.af_ID, i - 1, AF[i], false) end
-    y = y + UIGlobals.options_cr
+    y = y + ROW
     GUI.fps_ID = SetupVariableSpinner(T_FPS, y, 320, 174, 1)
     for i = #FPS, 1, -1 do UIButtons.AddItem(GUI.fps_ID, i - 1, FPS[i], false) end
+    y = y + ROW
+    GUI.hd_ID = SetupVariableSpinner(T_HD, y, 320, 174, 1)
+    for i = #HD, 1, -1 do UIButtons.AddItem(GUI.hd_ID, i - 1, HD[i], false) end
+    UIButtons.SetSelection(GUI.hd_ID, HD_NOW)
+    UIButtons.SetSelection(GUI.fx_ID, FX_NOW)
     UIButtons.SetSelection(GUI.af_ID, AF_NOW)
     UIButtons.SetSelection(GUI.fps_ID, FPS_NOW)
     UIButtons.SetSelection(GUI.res_ID, RES_NOW)
@@ -178,9 +189,11 @@ function StartLoop() return true end
 function ActivateOptions()
     UIButtons.SetSelected(GUI.res_ID, GUI.optionChosen == 0)
     UIButtons.SetSelected(GUI.aa_ID, GUI.optionChosen == 1)
-    UIButtons.SetSelected(GUI.mode_ID, GUI.optionChosen == 2)
-    UIButtons.SetSelected(GUI.af_ID, GUI.optionChosen == 3)
-    UIButtons.SetSelected(GUI.fps_ID, GUI.optionChosen == 4)
+    UIButtons.SetSelected(GUI.fx_ID, GUI.optionChosen == 2)
+    UIButtons.SetSelected(GUI.mode_ID, GUI.optionChosen == 3)
+    UIButtons.SetSelected(GUI.af_ID, GUI.optionChosen == 4)
+    UIButtons.SetSelected(GUI.fps_ID, GUI.optionChosen == 5)
+    UIButtons.SetSelected(GUI.hd_ID, GUI.optionChosen == 6)
 end
 function MessageUpdate(msg)
     if GUI.finished == true then return end
@@ -199,7 +212,7 @@ function MessageUpdate(msg)
         GUI.finished = true
         EndFadePanel(true)
         PlayMenuNext()
-        pcall(error, "PGR4SET " .. UIButtons.GetSelection(GUI.res_ID) .. " " .. UIButtons.GetSelection(GUI.aa_ID) .. " " .. UIButtons.GetSelection(GUI.mode_ID) .. " " .. UIButtons.GetSelection(GUI.af_ID) .. " " .. UIButtons.GetSelection(GUI.fps_ID), 0)
+        pcall(error, "PGR4SET " .. UIButtons.GetSelection(GUI.res_ID) .. " " .. UIButtons.GetSelection(GUI.aa_ID) .. " " .. UIButtons.GetSelection(GUI.mode_ID) .. " " .. UIButtons.GetSelection(GUI.af_ID) .. " " .. UIButtons.GetSelection(GUI.fps_ID) .. " " .. UIButtons.GetSelection(GUI.hd_ID) .. " " .. UIButtons.GetSelection(GUI.fx_ID), 0)
         UIScreen.SetNextScreen("Options\\MainMenu.lua")
     end
 end
@@ -211,15 +224,15 @@ function EndLoop() return true end
     return lua;
 }
 
-// "PGR4SET <resolution> <anti-aliasing> <display mode: 0 windowed, 1 fullscreen> <filtering> <frame cap>" (indices) from the screen's Save.
+// "PGR4SET <resolution> <anti-aliasing> <display mode: 0 windowed, 1 fullscreen> <filtering> <frame cap> <HD textures> <FXAA>" (indices) from the screen's Save.
 bool GraphicsMenuCommand(const char* text, size_t len)
 {
     constexpr char kTag[] = "PGR4SET ";
     if (len < sizeof kTag - 1 || memcmp(text, kTag, sizeof kTag - 1) != 0)
         return false;
-    double r = -1, a = -1, m = -1, f = -1, c = -1;
+    double r = -1, a = -1, m = -1, f = -1, c = -1, t = -1, x = -1;
     const std::string args(text + sizeof kTag - 1, len - (sizeof kTag - 1));
-    if (sscanf(args.c_str(), "%lf %lf %lf %lf %lf", &r, &a, &m, &f, &c) != 5)
+    if (sscanf(args.c_str(), "%lf %lf %lf %lf %lf %lf %lf", &r, &a, &m, &f, &c, &t, &x) != 7)
         return true;
     Settings& s = GetSettings();
     if (r >= 0 && size_t(r) < g_resolutions.size())
@@ -252,8 +265,18 @@ bool GraphicsMenuCommand(const char* text, size_t len)
         s.maxFps = g_fps[size_t(c)];
         regpu::SetFrameLimit(s.maxFps, s.vsync);
     }
+    if (x == 0 || x == 1)
+    {
+        s.fxaa = x == 1;
+        regpu::SetFxaa(s.fxaa);
+    }
+    if (t == 0 || t == 1) // always set: the T key may have switched them since (regpu_host.cpp)
+    {
+        s.hdTextures = t == 1;
+        regpu::SetHdTextures(s.hdTextures);
+    }
     SaveSettings();
-    Log("ui: graphics options saved: %ux%u, %s, MSAA %ux, filtering %d, cap %u fps", s.width, s.height,
-        s.fullscreen ? "fullscreen" : "windowed", s.msaa, s.anisotropy, s.maxFps);
+    Log("ui: graphics options saved: %ux%u, %s, MSAA %ux, FXAA %d, filtering %d, cap %u fps, HD textures %d", s.width, s.height,
+        s.fullscreen ? "fullscreen" : "windowed", s.msaa, int(s.fxaa), s.anisotropy, s.maxFps, int(s.hdTextures));
     return true;
 }

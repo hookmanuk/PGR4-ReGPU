@@ -511,6 +511,19 @@ const std::map<std::string, Bound>& Bindings()
     return bound;
 }
 
+} // namespace
+
+// The launcher's Controls tab has given this key a job (a key does one thing: regpu_host.cpp's own keys leave it alone).
+bool KeyBound(int vk)
+{
+    for (const auto& [target, b] : Bindings())
+        if (std::find(b.keys.begin(), b.keys.end(), vk) != b.keys.end())
+            return true;
+    return false;
+}
+
+namespace
+{
 // The pad input's bound keys if it has any, else its default key, unless another input has that key bound (a key
 // does one thing: bound to the throttle, the up arrow no longer also presses D-pad up).
 bool Pressed(const char* target, int defaultKey)

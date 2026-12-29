@@ -38,9 +38,22 @@ These are in the launcher:
 | **HUD distance** | 50 cm | How far away that display floats |
 | **Road bumps** | Off | Lets the view jolt over bumps and in fast corners, as in the original game |
 | **Motion blur** | Off | The game's blur at speed |
-| **Headset mask** | Off | Skips drawing the corners your lenses hide, for a little more speed |
 
-MSAA and the other settings on the **Graphics** tab work in VR too.
+MSAA, FXAA and the other settings on the **Graphics** tab work in VR too. FXAA smooths jagged edges for little cost, and is off by default. Press **F** in the game to compare it on and off.
+
+### HD textures (optional)
+
+This version can load the HD texture pack made for [PGR4_2026](https://github.com/tazzkiller/PGR4_2026) by tazzkiller. Roads look sharper, and buildings a little crisper. The difference is subtle from the driver's seat.
+
+1. Get `textures_hd.pak` (6.5 GB) from the PGR4_2026 project.
+2. Put it in `Documents\pgr4`, or next to `pgr4.exe` (in `build\rel` inside the folder you installed to).
+3. Start the game. The textures are on by default once the file is there.
+
+The **HD textures** switch on the launcher's **Graphics** tab shows whether the file was found. In the game, press **T** to switch between the HD and original textures.
+
+The pack uses up to 3 GB more video memory. If the game stutters, turn it off.
+
+The pack is not included here, and this project is not affiliated with PGR4_2026. Please don't report problems with this version to them. Thanks to tazzkiller for the pack and its format.
 
 ### Good to know
 

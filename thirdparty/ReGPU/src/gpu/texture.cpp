@@ -532,6 +532,26 @@ size_t TextureSourceSize(const TextureFetch& fetch)
     return size_t(pitchBlocks) * rows * (size_t(1) << info.log2Bytes);
 }
 
+size_t TextureBaseExtent(const TextureFetch& fetch)
+{
+    FormatInfo info;
+    // (Dword 2 bits 26-31: the slices of a 2D array, less one.)
+    if (fetch.Type() != 2 || fetch.Dimension() != 1 || (fetch.dwords[2] >> 26) || !fetch.Address() || !Info(fetch.Format(), info))
+        return 0;
+    const uint32_t bs = info.blockSize;
+    uint32_t right = (fetch.Width() + bs - 1) / bs, bottom = (fetch.Height() + bs - 1) / bs;
+    uint32_t packX, packY;
+    PackedMipOffset(fetch, bs, packX, packY);
+    right += packX;
+    bottom += packY;
+    const uint32_t pitch = (fetch.Pitch() / bs + 31) & ~31u;
+    if (!fetch.Tiled())
+        return ((size_t(bottom) - 1) * pitch + right) << info.log2Bytes;
+    // The last 32x32 tile's start, and how far a tile's blocks reach from it.
+    const uint32_t reach = info.log2Bytes == 0 ? 0xA00 : info.log2Bytes == 1 ? 0xC00 : 0x400u << info.log2Bytes;
+    return size_t(TextureTiledOffset((right - 1) & ~31u, (bottom - 1) & ~31u, pitch, info.log2Bytes)) + reach;
+}
+
 uint32_t TextureBCKind(uint32_t format)
 {
     switch (format)

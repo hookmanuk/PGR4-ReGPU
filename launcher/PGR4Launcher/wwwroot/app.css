@@ -209,6 +209,7 @@ textarea { resize: vertical; min-height: 120px; }
   position: fixed; z-index: 20; max-width: 300px; pointer-events: none;
   background: #232833; border: 1px solid #353b48; color: #e2e4ea; font-size: 12.5px; line-height: 1.45;
   padding: 8px 11px; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+  white-space: pre-line; overflow-wrap: anywhere;
   opacity: 0; transform: translateY(3px); transition: opacity .12s, transform .12s;
 }
 .tooltip.on { opacity: 1; transform: none; }

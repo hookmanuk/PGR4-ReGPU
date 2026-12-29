@@ -80,6 +80,12 @@ void Load()
             g_settings.upscaler = ParseUpscaler(value);
         else if (key == "upscale_quality")
             g_settings.quality = uint32_t(atoi(value.c_str()));
+        else if (key == "fxaa")
+            g_settings.fxaa = value == "1";
+        else if (key == "hd_textures")
+            g_settings.hdTextures = value != "0";
+        else if (key == "countdown_pan")
+            g_settings.countdownPan = value == "1";
         else if (key == "sharpness")
             g_settings.sharpness = float(atof(value.c_str()));
         else if (key == "anisotropy")
@@ -163,6 +169,12 @@ void Load()
         g_settings.upscaler = ParseUpscaler(v);
     if (const char* v = getenv("PGR4_UPSCALE_QUALITY"))
         g_settings.quality = uint32_t(atoi(v));
+    if (const char* v = getenv("PGR4_FXAA"))
+        g_settings.fxaa = atoi(v) != 0;
+    if (const char* v = getenv("PGR4_HD_TEXTURES"))
+        g_settings.hdTextures = atoi(v) != 0;
+    if (const char* v = getenv("PGR4_COUNTDOWN_PAN"))
+        g_settings.countdownPan = atoi(v) != 0;
     if (const char* v = getenv("PGR4_SHARPNESS"))
         g_settings.sharpness = float(atof(v));
     g_settings.quality = std::min<uint32_t>(g_settings.quality, 4);
@@ -253,6 +265,9 @@ void SaveSettings()
     out << "upscaler=" << UpscalerName(s.upscaler) << "\n";
     out << "upscale_quality=" << s.quality << "\n";
     out << "sharpness=" << s.sharpness << "\n";
+    out << "fxaa=" << (s.fxaa ? 1 : 0) << "\n";
+    out << "hd_textures=" << (s.hdTextures ? 1 : 0) << "\n";
+    out << "countdown_pan=" << (s.countdownPan ? 1 : 0) << "\n";
     out << "anisotropy=" << s.anisotropy << "\n";
     out << "hide_shader_overlay=" << (s.hideShaderOverlay ? 1 : 0) << "\n";
     out << "vr=" << (s.vr ? 1 : 0) << "\nvr_eye=" << s.vrEye << "\nvr_scale=" << s.vrScale << "\nlens_mask=" << (s.lensMask ? 1 : 0) << "\nhud_scale=" << s.hudScale << "\nhud_distance=" << s.hudDistance << "\nroad_bumps=" << (s.roadBumps ? 1 : 0) << "\nmotion_blur=" << s.motionBlur << "\nvr_fov=" << s.vrFov << "\n";

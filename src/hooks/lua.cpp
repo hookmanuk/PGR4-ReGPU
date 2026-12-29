@@ -2,6 +2,7 @@
 // luaD_throw(L, errcode) has the message on the stack top for runtime
 // errors. Layout (32-bit big-endian): L->top at +8, TValue 16 bytes with
 // the type tag at +8, TString characters at +16.
+#include <bit>
 #include <windows.h>
 #include <cstring>
 #include <string>
@@ -9,6 +10,7 @@
 #include "kernel/imports.h"
 #include "log.h"
 #include "memory.h"
+#include "settings.h"
 
 // hooks/graphics_menu.cpp
 std::string GraphicsMenuPatch();
@@ -217,6 +219,68 @@ PPC_FUNC(sub_82508308)
 
 void TitleScreenReached(); // kernel/imports_xam.cpp
 void SetProfileScreens(bool on);
+
+// The countdown to a race (Ingame\\321Go.lua, PlayStartCams) plays a camera a number, by style (sub_824BE728). On 3 a race
+// on the grid (style 2) and a one-on-one (style 14) sit in the driver's seat and swing the view sideways, 20 to 45 and 7 to
+// 27 degrees off the road. Here 3 is the grid's shot on 4 (style 1, sub_824BC910: off the car's front left corner, drifting
+// slightly) from the front right corner instead; the other numbers stay. countdown_pan=1: the swing.
+// The camera's own functions: +164 its kind (1: outside the car, 2: the driver's seat), +168 a key (r5 position from the
+// car: right, up, ahead; f1 seconds, f2 pitch, f3 yaw, f4 roll).
+static void FrontRightCorner(PPCContext& ctx, uint8_t* base)
+{
+    const uint32_t camera = ctx.r3.u32, vtable = PPC_LOAD_U32(camera);
+    const uint64_t r1 = ctx.r1.u64, lr = ctx.lr;
+    ctx.r1.u32 -= 160;
+    PPC_STORE_U32(ctx.r1.u32, uint32_t(r1));
+    const uint32_t position = ctx.r1.u32 + 80;
+    ctx.r4.s64 = 1;
+    PPC_CALL_INDIRECT_FUNC(PPC_LOAD_U32(vtable + 164));
+    static constexpr struct { double seconds; float at[4]; } kKeys[] = { { 0.0, { 1.6f, 0.5f, 3.1f, 0.0f } }, { 2.0, { 1.5f, 0.5f, 3.0f, 0.0f } } };
+    for (const auto& key : kKeys)
+    {
+        for (uint32_t i = 0; i < 4; ++i)
+            PPC_STORE_U32(position + i * 4, std::bit_cast<uint32_t>(key.at[i]));
+        ctx.r3.u64 = camera;
+        ctx.r5.u64 = position;
+        ctx.f1.f64 = key.seconds;
+        ctx.f2.f64 = -10.0;
+        ctx.f3.f64 = 140.0;
+        ctx.f4.f64 = 10.0;
+        PPC_CALL_INDIRECT_FUNC(PPC_LOAD_U32(vtable + 168));
+    }
+    ctx.r1.u64 = r1;
+    ctx.lr = lr;
+}
+
+PPC_FUNC_IMPL(__imp__sub_824BE098);
+
+// Style 2. On a bike the game plays a shot from outside instead, which stays.
+PPC_FUNC(sub_824BE098)
+{
+    if (GetSettings().countdownPan)
+        return __imp__sub_824BE098(ctx, base);
+    const uint32_t camera = ctx.r3.u32;
+    const uint64_t lr = ctx.lr;
+    PPC_CALL_INDIRECT_FUNC(PPC_LOAD_U32(PPC_LOAD_U32(camera) + 72)); // its vehicle; +36: not a car
+    const bool bike = PPC_LOAD_U32(ctx.r3.u32 + 36) != 0;
+    ctx.r3.u64 = camera;
+    ctx.lr = lr;
+    if (bike)
+        return __imp__sub_824BE098(ctx, base);
+    Log("countdown: the front right corner on 3");
+    FrontRightCorner(ctx, base);
+}
+
+PPC_FUNC_IMPL(__imp__sub_824BDB08);
+
+// Style 14.
+PPC_FUNC(sub_824BDB08)
+{
+    if (GetSettings().countdownPan)
+        return __imp__sub_824BDB08(ctx, base);
+    Log("countdown: the front right corner on 3");
+    FrontRightCorner(ctx, base);
+}
 
 PPC_FUNC_IMPL(__imp__sub_82508568);
 

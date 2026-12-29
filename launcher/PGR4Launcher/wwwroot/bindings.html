@@ -20,7 +20,8 @@
   .bind-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.25fr); gap: 14px; padding: 0 22px 22px; }
   .bind-grid .panel { overflow: auto; }
   .bind-left { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
-  .bind-left .panel:last-child { flex: 1; min-height: 0; }
+  /* Force feedback and the inputs: half the height each, and each scrolls by itself. */
+  .bind-left .panel { flex: 1 1 0; min-height: 0; }
   .ffb-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; align-items: end; }
   .ffb-grid .field { margin-bottom: 8px; }
   /* Each effect's strength (force feedback from the handling): name, slider, percent. */

@@ -170,7 +170,16 @@ function render() {
   fill($("language"), o.languages.map((l) => ({ value: l.id, name: l.name })), set.language)
   $("lang-note").textContent = o.missingLanguages.length
     ? `Your disc also has ${o.missingLanguages.join(", ")} text. Those can't be picked yet.` : ""
-  for (const k of ["skipIntro", "lowPerformance", "threadPinning", "vr", "lensMask", "roadBumps", "motionBlur"]) $(k).classList.toggle("on", !!set[k])
+  for (const k of ["skipIntro", "lowPerformance", "threadPinning", "vr", "roadBumps", "motionBlur", "hdTextures", "fxaa"]) $(k).classList.toggle("on", !!set[k])
+  // HD textures: only with a pack the game can read. The setting itself is kept, so the pack works once it is there.
+  const hd = s.hdPack, hdOk = !!(hd && hd.ok)
+  $("hdTextures").disabled = !hdOk
+  $("hdTextures").classList.toggle("on", hdOk && set.hdTextures)
+  $("hdSub").textContent = hdOk ? "Pack found" : hd ? "textures_hd.pak can't be used" : "textures_hd.pak not found"
+  const hdAbout = "Sharper roads, and slightly crisper buildings, on the desktop and in VR. Takes up to 3 GB more video memory."
+  $("hdRow").dataset.tip = hdOk ? `HD file found: ${hd.path}\n\n${hdAbout}`
+    : hd ? `HD file found, but it isn't a texture pack the game can read: ${hd.path}\n\nIt may be an unfinished download. Until it's replaced, this can't be turned on.`
+    : `HD file not found, so this can't be turned on.\n\n${hdAbout} They need the HD texture pack made for PGR4 2026, a separate 6.5 GB download. Put textures_hd.pak in one of these folders:\n${s.paths.exe}\n${s.paths.user}`
   $("vrScaleRow").hidden = !set.vr
   $("vrScaleRow").style.display = set.vr ? "" : "none"
   $("vrScale").value = set.vrScale
@@ -194,6 +203,7 @@ function render() {
     line("HUD", `${set.hudScale}%, ${set.hudDistance} cm away`)
   }
   line("Anti-aliasing", (o.msaa.find((m) => m.value === set.msaa) || { name: "Off" }).name)
+  if (set.fxaa) line("FXAA", "on")
   line("Language", lang ? lang.name : "English")
   line("Intro", set.skipIntro ? "skipped" : "plays")
 
@@ -274,7 +284,7 @@ $("vrScale").oninput = (e) => showVrScale(+e.target.value)
 $("vrScale").onchange = (e) => change({ vrScale: +e.target.value })
 $("anisotropy").onchange = (e) => change({ anisotropy: +e.target.value })
 $("language").onchange = (e) => change({ language: +e.target.value })
-for (const k of ["skipIntro", "lowPerformance", "threadPinning", "vr", "lensMask", "roadBumps", "motionBlur"]) $(k).onclick = () => change({ [k]: !state.settings[k] })
+for (const k of ["skipIntro", "lowPerformance", "threadPinning", "vr", "roadBumps", "motionBlur", "hdTextures", "fxaa"]) $(k).onclick = () => change({ [k]: !state.settings[k] })
 
 // ---- actions
 

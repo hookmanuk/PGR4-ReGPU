@@ -32,6 +32,12 @@ struct Config
     Upscaler upscaler = Upscaler::Off;
     uint32_t quality = 1;   // 0 native (anti-aliasing only), 1 quality, 2 balanced, 3 performance, 4 ultra performance
     float sharpness = 0.5f; // 0-1
+    // FXAA on the scene, before post-processing and the HUD (each eye in VR), with or without MSAA. SetFxaa while the game runs.
+    bool fxaa = false;
+    // Replacement textures: a pack file (gpu/hd_textures.h) with sharper versions of the title's own. Empty or not there:
+    // none. hdTextures: used from the start (SetHdTextures switches while the game runs).
+    std::filesystem::path hdPack;
+    bool hdTextures = true;
     std::filesystem::path userDir = "."; // shader and pipeline caches, dumps, regpu.log, regpu-bad-pipelines.txt
     std::wstring windowTitle = L"ReGPU";
     // A window the host already owns (an HWND): ReGPU presents into it instead of opening its own.
@@ -263,6 +269,8 @@ void SetFullscreen(bool on);
 // next frame with the host GPU idle; the surfaces are rebuilt and every pipeline is built again for the
 // new count (a hitch while they compile). Lowered to what the device supports.
 void SetMsaa(uint32_t samples);
+void SetFxaa(bool on); // from the next scene
+bool ToggleFxaa();     // and what it is now
 // Changes the frame cap and vsync while the game runs (a host's options screen); Config's maxFps
 // and vsync are the starting values.
 void SetFrameLimit(uint32_t maxFps, bool vsync);
@@ -270,4 +278,8 @@ void SetFrameLimit(uint32_t maxFps, bool vsync);
 // that many samples at most (2-16) for every wrapping linear fetch. Applies to the 2D pixel fetches of
 // REGPU_LEAN_FETCH (its sampler table); others keep their samplers.
 void SetAnisotropy(int maxAnisotropy);
+// The replacement textures of Config's hdPack on or off while the game runs. Without a pack it does nothing.
+void SetHdTextures(bool on);
+// The other way round from now: 1 on, 0 off, -1 when there is no pack.
+int ToggleHdTextures();
 } // namespace regpu

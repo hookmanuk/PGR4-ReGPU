@@ -46,10 +46,6 @@
         <div><div class="toggle-title">HUD distance</div><div class="toggle-sub" id="hudDistanceText">50 cm</div></div>
         <input id="hudDistance" type="range" min="30" max="300" step="10" value="50" aria-label="HUD distance" style="width:45%;accent-color:currentColor">
       </div>
-      <div class="toggle-row" data-tip="Skips drawing the corners your headset's driver says you can't see, and leaves them black. A little lighter on the graphics card. Turn it off if you can see its edge.">
-        <div><div class="toggle-title">Headset mask</div><div class="toggle-sub">Black corners outside the lenses, a little faster</div></div>
-        <button class="switch" id="lensMask" role="switch"></button>
-      </div>
       <div class="toggle-row" data-tip="The game's blur of the whole picture at speed, in VR. Off is sharper, kinder in a headset and much lighter on the graphics card.">
         <div><div class="toggle-title">Motion blur</div><div class="toggle-sub">Blur of the picture at speed</div></div>
         <button class="switch" id="motionBlur" role="switch"></button>
@@ -89,10 +85,18 @@
         <span>MSAA</span>
         <select id="msaa"></select>
       </label>
+      <div class="toggle-row" data-tip="Smooths every jagged edge in the finished picture, including the fences, trees and crowds that MSAA misses. Works on its own or on top of MSAA, on the desktop and in VR. Costs little, but softens fine detail slightly. The race display stays sharp.">
+        <div><div class="toggle-title">FXAA</div><div class="toggle-sub">Also smooths fences and trees</div></div>
+        <button class="switch" id="fxaa" role="switch"></button>
+      </div>
       <label class="field" data-tip="Keeps road and ground textures sharp when seen at a low angle, ahead of the car. Costs a little GPU time. Game default keeps each texture's own setting.">
         <span>Anisotropic filtering</span>
         <select id="anisotropy"></select>
       </label>
+      <div class="toggle-row" data-tip="Looking for textures_hd.pak…" id="hdRow">
+        <div><div class="toggle-title">HD textures</div><div class="toggle-sub" id="hdSub">Needs textures_hd.pak</div></div>
+        <button class="switch" id="hdTextures" role="switch"></button>
+      </div>
     </section>
 
     <section class="panel">

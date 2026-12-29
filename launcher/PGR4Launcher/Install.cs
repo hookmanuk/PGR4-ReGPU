@@ -34,6 +34,26 @@ public static class Paths
     public static string DlcDisabled => Path.Combine(User, "dlc-disabled");
     public static string Update => Path.Combine(User, "update");
 
+    /// <summary>The HD texture pack the game would load: beside pgr4.exe, else in the user folder (src/regpu_host.cpp).
+    /// Null when there is none; ok says whether it is a pack the game can read (an unfinished or wrong download may not be).</summary>
+    public static object? HdPack()
+    {
+        foreach (var folder in new[] { Path.GetDirectoryName(Exe)!, User })
+        {
+            var path = Path.Combine(folder, "textures_hd.pak");
+            if (!File.Exists(path)) continue;
+            var magic = new byte[8];
+            try
+            {
+                using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                f.ReadAtLeast(magic, 8, false);
+            }
+            catch (Exception) { }
+            return new { path, ok = magic.AsSpan().SequenceEqual("PGR4HDP1"u8) };
+        }
+        return null;
+    }
+
     /// <summary>Documents\pgr4 in the Documents folder Windows reports (it may be moved off C:), as pgr4.exe picks it
     /// (src/user_dir.cpp): if only the old %USERPROFILE%\Documents\pgr4 exists, that one.</summary>
     static string FindUser()
@@ -65,6 +85,9 @@ public sealed class GameSettings
     public bool Vsync { get; set; } = true;
     public int MaxFps { get; set; } = 60;
     public int Msaa { get; set; } = 1;
+    public bool Fxaa { get; set; }
+    public bool HdTextures { get; set; } = true; // textures_hd.pak, when it is beside pgr4.exe or in the user folder
+    public bool CountdownPan { get; set; } // the view swinging sideways in the driver's seat on 3 of the countdown
     public bool Enhance { get; set; }
     public bool SkipIntro { get; set; }
     public bool LowPerformance { get; set; }
@@ -101,7 +124,7 @@ public sealed class GameSettings
     public int RenderScale { get; set; } = 100;
     public int Sharpening { get; set; }
 
-    static readonly string[] Known = ["vr", "vr_scale", "hud_scale", "hud_distance", "lens_mask", "road_bumps", "motion_blur", "screen_shake", "profile", "resolution", "aspect", "fullscreen", "vsync", "max_fps", "msaa", "enhance", "skip_intro", "low_performance", "thread_pinning", "language", "anisotropy", "hide_shader_overlay", "upscaler", "upscale_quality", "sharpness", "wheel_strength", "wheel_spring", "wheel_reverse", "wheel_rotation", "ffb_mode", "ffb_model", "steer_anim", "steer_linear", "shifter_clutch", "car_rotation", "bike_rotation", .. FfbKeys.Select(k => "ffb_" + k)];
+    static readonly string[] Known = ["vr", "vr_scale", "hud_scale", "hud_distance", "lens_mask", "road_bumps", "motion_blur", "screen_shake", "profile", "resolution", "aspect", "fullscreen", "vsync", "max_fps", "msaa", "enhance", "skip_intro", "low_performance", "thread_pinning", "language", "anisotropy", "hide_shader_overlay", "upscaler", "upscale_quality", "countdown_pan", "fxaa", "hd_textures", "sharpness", "wheel_strength", "wheel_spring", "wheel_reverse", "wheel_rotation", "ffb_mode", "ffb_model", "steer_anim", "steer_linear", "shifter_clutch", "car_rotation", "bike_rotation", .. FfbKeys.Select(k => "ffb_" + k)];
     // upscale_quality's presets (src/settings.cpp SceneScale): native, 1.5x, 1.7x, 2x and 3x per axis.
     static readonly int[] QualityScale = [100, 67, 59, 50, 33];
 
@@ -132,6 +155,9 @@ public sealed class GameSettings
                 case "hide_shader_overlay": s.HideShaderOverlay = v == "1"; break;
                 case "upscaler": upscaler = v; break;
                 case "upscale_quality": quality = int.TryParse(v, out var q) ? Math.Clamp(q, 0, 4) : 1; break;
+                case "fxaa": s.Fxaa = v == "1"; break;
+                case "hd_textures": s.HdTextures = v != "0"; break;
+                case "countdown_pan": s.CountdownPan = v == "1"; break;
                 case "sharpness":
                     sharpness = double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var sh) ? sh : 0.5;
                     break;
@@ -187,7 +213,7 @@ public sealed class GameSettings
         sb.Append($"resolution={Resolution}\naspect={Aspect}\nfullscreen={B(Fullscreen)}\nvsync={B(Vsync)}\n");
         sb.Append($"max_fps={Math.Clamp(MaxFps, 30, 360)}\nmsaa={Msaa}\nenhance=0\nskip_intro={B(SkipIntro)}\nlow_performance={B(LowPerformance)}\nthread_pinning={B(ThreadPinning)}\nlanguage={Language}\n");
         sb.Append($"anisotropy={(Anisotropy < 0 ? -1 : Math.Clamp(Anisotropy, 0, 16))}\nhide_shader_overlay={B(HideShaderOverlay)}\n");
-        sb.Append($"vr={B(Vr)}\nvr_scale={VrScale}\nhud_scale={HudScale}\nhud_distance={HudDistance}\nlens_mask={B(LensMask)}\nroad_bumps={B(RoadBumps)}\nmotion_blur={B(MotionBlur)}\n");
+        sb.Append($"vr={B(Vr)}\nvr_scale={VrScale}\nhud_scale={HudScale}\nhud_distance={HudDistance}\nlens_mask={B(LensMask)}\nroad_bumps={B(RoadBumps)}\nmotion_blur={B(MotionBlur)}\ncountdown_pan={B(CountdownPan)}\nfxaa={B(Fxaa)}\nhd_textures={B(HdTextures)}\n");
         sb.Append($"wheel_strength={Math.Clamp(WheelStrength, 0, 100)}\nwheel_spring={Math.Clamp(WheelSpring, 0, 100)}\nwheel_reverse={B(WheelReverse)}\nwheel_rotation={Math.Clamp(WheelRotation, 0, 3600)}\n");
         sb.Append($"ffb_model={(FfbPhysics ? "physics" : "game")}\nsteer_anim={B(SteerAnim)}\nsteer_linear={B(SteerLinear)}\nshifter_clutch={B(ShifterClutch)}\ncar_rotation={Math.Clamp(CarRotation, 0, 3600)}\nbike_rotation={Math.Clamp(BikeRotation, 0, 3600)}\n");
         foreach (var k in FfbKeys) sb.Append($"ffb_{k}={Math.Clamp(Ffb.GetValueOrDefault(k, 100), 0, 200)}\n");

@@ -200,7 +200,8 @@ public sealed class Bridge
         {
             settings,
             version = Updater.InstalledVersion(),
-            paths = new { root = Paths.Root, user = Paths.User },
+            paths = new { root = Paths.Root, user = Paths.User, exe = Path.GetDirectoryName(Paths.Exe) },
+            hdPack = Paths.HdPack(),
             checks = new
             {
                 exe = File.Exists(Paths.Exe),
